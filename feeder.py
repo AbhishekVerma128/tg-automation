@@ -3,6 +3,7 @@ import re
 import json
 import asyncio
 import threading
+from urllib.parse import unquote, urlparse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 # Python 3.12+ / Render event loop guard
@@ -35,12 +36,77 @@ API_HASH = os.environ.get("API_HASH", "814108c4c350f0fbf4925e3928d3fdb0")
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
 
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "@notescarrier_video_extractor_bot")
-JSON_FILE = os.environ.get("JSON_FILE", "onlyStationMaster.json")
-TAG_PREFIX = "[STATION_MASTER_DONE]"
+JSON_FILE = os.environ.get("JSON_FILE", "selectionBatch12Updated.json")
+TAG_PREFIX = os.environ.get("TAG_PREFIX", "[SEL12_DONE]")
 
 def clean_filename(name: str) -> str:
     name = re.sub(r'[\\/*?:"<>|]', '', name)
     return " ".join(name.split()).strip()
+
+def pick_best_video(cls: dict) -> tuple[str | None, str | None]:
+    """
+    Priority:
+    1. MP4 (prefer 720p)
+    2. m3u8 (HLS playlist)
+    3. Other direct video links
+    """
+    recs = cls.get("mp4Recordings", [])
+    c_link = cls.get("class_link", "").strip()
+
+    all_recs = list(recs)
+    if c_link and not any(r.get("url") == c_link for r in recs):
+        all_recs.append({"url": c_link, "quality": "ClassLink"})
+
+    mp4_candidates = []
+    m3u8_candidates = []
+    other_candidates = []
+
+    for r in all_recs:
+        url = r.get("url", "").strip()
+        quality = str(r.get("quality", "")).lower()
+        if not url:
+            continue
+
+        url_lower = url.lower()
+        if ".mp4" in url_lower:
+            mp4_candidates.append((url, quality))
+        elif ".m3u8" in url_lower:
+            m3u8_candidates.append((url, quality))
+        else:
+            other_candidates.append((url, quality))
+
+    # 1. MP4 Preference (prefer 720p)
+    if mp4_candidates:
+        for u, q in mp4_candidates:
+            if "720" in q:
+                return u, "mp4"
+        return mp4_candidates[0][0], "mp4"
+
+    # 2. m3u8 Fallback
+    if m3u8_candidates:
+        for u, q in m3u8_candidates:
+            if "720" in q or "vod" in u.lower():
+                return u, "m3u8"
+        return m3u8_candidates[0][0], "m3u8"
+
+    # 3. Direct/Other fallback
+    if other_candidates:
+        return other_candidates[0][0], "video"
+
+    return None, None
+
+def extract_pdf_urls(class_pdf_list: list) -> list:
+    """Handles both comma-separated and list formats of PDF links."""
+    results = []
+    for item in class_pdf_list:
+        raw_url = item.get("url") or item.get("uploadPdf") or ""
+        item_name = item.get("name")
+        # Split by comma in case multiple URLs are merged into a single string
+        for u in raw_url.split(","):
+            u = u.strip().rstrip(",")
+            if u.startswith("http"):
+                results.append((u, item_name))
+    return results
 
 def load_tasks_from_json(filepath: str) -> list:
     if not os.path.exists(filepath):
@@ -50,34 +116,62 @@ def load_tasks_from_json(filepath: str) -> list:
     with open(filepath, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    batch_data = next(iter(data.values())) if isinstance(data, dict) else {}
-    batch_info = batch_data.get("info", {})
-    batch_title = batch_info.get("title", "Station Master Batch 2026")
+    # Course batch title
+    course_info = data.get("course", {})
+    batch_title = course_info.get("title", "SELECTION BATCH 12.0")
 
-    topic_groups = batch_data.get("classes", {}).get("classes", [])
+    # Classes array
+    classes_root = data.get("classes", {})
+    if isinstance(classes_root, dict):
+        topic_groups = classes_root.get("classes", [])
+    elif isinstance(classes_root, list):
+        topic_groups = classes_root
+    else:
+        topic_groups = []
+
     tasks = []
 
     for topic_group in topic_groups:
-        topic_name = topic_group.get("topicName", "General")
+        topic_name = topic_group.get("topicName", "General").strip()
         class_items = topic_group.get("classes", [])
 
         for cls in class_items:
-            cls_title = cls.get("title", "Lecture")
-            recordings = cls.get("mp4Recordings", [])
+            cls_title = cls.get("title", "Lecture").strip()
 
-            for rec in recordings:
-                v_url = rec.get("url", "").strip()
-                if not v_url:
-                    continue
-
-                v_title = clean_filename(f"{topic_name} - {cls_title}")
+            # 1. Video task (MP4 preference > m3u8)
+            v_url, v_fmt = pick_best_video(cls)
+            if v_url:
+                v_filename = clean_filename(f"{cls_title}.mp4")
                 tasks.append({
                     "type": "video",
                     "url": v_url,
-                    "title": v_title,
+                    "title": cls_title,
                     "topic": topic_name,
                     "batch": batch_title,
-                    "filename": f"{v_title}.mp4"
+                    "filename": v_filename
+                })
+
+            # 2. PDF task(s) for this class
+            pdf_list = extract_pdf_urls(cls.get("classPdf", []))
+            for idx, (p_url, p_name) in enumerate(pdf_list):
+                if p_name and p_name.strip():
+                    base_name = clean_filename(unquote(p_name.strip()))
+                else:
+                    path_name = os.path.basename(urlparse(p_url).path)
+                    base_name = clean_filename(unquote(path_name))
+                    if not base_name or not base_name.lower().endswith(".pdf"):
+                        base_name = clean_filename(f"{cls_title} Part {idx+1}")
+
+                if not base_name.lower().endswith(".pdf"):
+                    base_name += ".pdf"
+
+                tasks.append({
+                    "type": "pdf",
+                    "url": p_url,
+                    "title": cls_title,
+                    "topic": topic_name,
+                    "batch": batch_title,
+                    "filename": base_name
                 })
 
     return tasks
@@ -89,7 +183,7 @@ async def get_completed_items(client: Client, bot_username: str) -> tuple[set, s
     print("🔄 Progress sync kar rahe hain (Saved Messages + Bot Chat)...")
 
     try:
-        async for msg in client.get_chat_history("me", limit=2000):
+        async for msg in client.get_chat_history("me", limit=3000):
             if msg.text and msg.text.startswith(TAG_PREFIX):
                 content = msg.text.replace(TAG_PREFIX, "").strip()
                 if "|" in content:
@@ -104,7 +198,7 @@ async def get_completed_items(client: Client, bot_username: str) -> tuple[set, s
         print(f"⚠️ Saved Messages read error: {e}")
 
     try:
-        async for msg in client.get_chat_history(bot_username, limit=500):
+        async for msg in client.get_chat_history(bot_username, limit=1000):
             text = msg.text or msg.caption or ""
             match = re.search(r"uploaded to channel!\s*\(`([^`]+)`\)", text, re.I)
             if match:
@@ -113,7 +207,7 @@ async def get_completed_items(client: Client, bot_username: str) -> tuple[set, s
     except Exception as e:
         print(f"⚠️ Bot chat history scan error: {e}")
 
-    print(f"📊 Pehle se completed videos: {len(completed_urls.union(completed_filenames))}")
+    print(f"📊 Pehle se completed items: {len(completed_urls.union(completed_filenames))}")
     return completed_urls, completed_filenames
 
 async def mark_item_completed(client: Client, url: str, filename: str):
@@ -152,7 +246,7 @@ async def wait_for_bot_response(client: Client, bot_username: str, trigger_msg_i
         except Exception as e:
             print(f"   ⚠️ Poll error: {e}")
 
-    print("   ⏳ Timeout: Bot ne 30 min me response nahi diya.")
+    print("   ⏳ Timeout: Bot ne timeout period me response nahi diya.")
     return False
 
 async def main():
@@ -164,9 +258,9 @@ async def main():
     print(f"🌐 Health server started on port {os.environ.get('PORT', 8080)}")
 
     tasks = load_tasks_from_json(JSON_FILE)
-    print(f"📊 Total video tasks in JSON: {len(tasks)}")
+    print(f"📊 Total tasks loaded: {len(tasks)}")
     if not tasks:
-        print("❌ Koi task nahi mila, JSON structure ya path check karein.")
+        print("❌ Koi task nahi mila, JSON check karein.")
         return
 
     app = Client("feeder_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING)
@@ -181,11 +275,12 @@ async def main():
             t for t in tasks
             if t["url"] not in completed_urls and t["filename"] not in completed_filenames
         ]
-        print(f"🚀 Pending videos to upload: {len(pending_tasks)}")
+        print(f"🚀 Pending tasks to process: {len(pending_tasks)}")
 
         for idx, task in enumerate(pending_tasks, 1):
-            print(f"\n[{idx}/{len(pending_tasks)}] 📤 Sending: {task['filename']}")
-            print(f"    Topic: {task['topic']} | Type: {task['type']}")
+            tag_icon = "🎬 [VIDEO]" if task["type"] == "video" else "📄 [PDF]"
+            print(f"\n[{idx}/{len(pending_tasks)}] {tag_icon} Sending: {task['filename']}")
+            print(f"    Topic: {task['topic']} | Batch: {task['batch']}")
 
             payload = f"{task['url']} | {task['filename']} | {task['topic']} | {task['batch']}"
 
@@ -196,8 +291,10 @@ async def main():
                 await asyncio.sleep(5)
                 continue
 
-            print("    ⏳ Waiting for uploader bot to download & upload...")
-            success = await wait_for_bot_response(app, BOT_USERNAME, sent_msg.id)
+            print("    ⏳ Waiting for uploader bot response...")
+            # PDFs are quick, videos may take longer
+            timeout_limit = 1800 if task["type"] == "video" else 300
+            success = await wait_for_bot_response(app, BOT_USERNAME, sent_msg.id, timeout=timeout_limit)
 
             if success:
                 print("    ✅ Upload confirmed!")
@@ -209,7 +306,7 @@ async def main():
 
             await asyncio.sleep(2)
 
-        print("\n🎉 All pending video tasks processed!")
+        print("\n🎉 Sabhi topics ke video aur PDF tasks process ho gaye!")
 
 if __name__ == "__main__":
     asyncio.run(main())
