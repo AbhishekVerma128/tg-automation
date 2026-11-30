@@ -3,7 +3,7 @@ import re
 import json
 import asyncio
 import threading
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, quote, urlsplit, urlunsplit
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 # Python 3.12+ / Render event loop guard
@@ -13,7 +13,6 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 from pyrogram import Client
-from pyrogram.types import Message
 
 # ================= DUMMY HEALTH SERVER =================
 class HealthHandler(BaseHTTPRequestHandler):
@@ -37,11 +36,38 @@ SESSION_STRING = os.environ.get("SESSION_STRING", "")
 
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "@notescarrier_video_extractor_bot")
 JSON_FILE = os.environ.get("JSON_FILE", "selectionBatch12Updated.json")
-TAG_PREFIX = os.environ.get("TAG_PREFIX", "[SEL12_DONE]")
+
+# History sync ke liye possible prefixes
+TAG_PREFIXES = ["[SEL12_DONE]", "[STATION_MASTER_DONE]", "[FEEDER_DONE]"]
+DEFAULT_TAG = "[SEL12_DONE]"
 
 def clean_filename(name: str) -> str:
     name = re.sub(r'[\\/*?:"<>|]', '', name)
     return " ".join(name.split()).strip()
+
+def normalize_key(text: str) -> str:
+    """Case, extra spaces aur symbols normalize karta hai taaki match 100% accurate ho"""
+    if not text:
+        return ""
+    text = unquote(text.strip().lower())
+    # sirf alphanumeric characters aur extensions compare karein
+    return re.sub(r'[^a-z0-9]', '', text)
+
+def encode_url(url: str) -> str:
+    """
+    Spaces aur brackets ko %20, %28, %29 me encode karta hai 
+    taaki bot ko invalid URL error na aaye.
+    """
+    url = url.strip()
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        safe_path = quote(unquote(parts.path), safe="/:@!$&'()*+,;=-_~")
+        safe_query = quote(unquote(parts.query), safe="=&?/:@!$'()*+,;=-_~")
+        return urlunsplit((parts.scheme, parts.netloc, safe_path, safe_query, parts.fragment))
+    except Exception:
+        return url.replace(" ", "%20")
 
 def pick_best_video(cls: dict) -> tuple[str | None, str | None]:
     """
@@ -79,33 +105,31 @@ def pick_best_video(cls: dict) -> tuple[str | None, str | None]:
     if mp4_candidates:
         for u, q in mp4_candidates:
             if "720" in q:
-                return u, "mp4"
-        return mp4_candidates[0][0], "mp4"
+                return encode_url(u), "mp4"
+        return encode_url(mp4_candidates[0][0]), "mp4"
 
     # 2. m3u8 Fallback
     if m3u8_candidates:
         for u, q in m3u8_candidates:
             if "720" in q or "vod" in u.lower():
-                return u, "m3u8"
-        return m3u8_candidates[0][0], "m3u8"
+                return encode_url(u), "m3u8"
+        return encode_url(m3u8_candidates[0][0]), "m3u8"
 
-    # 3. Direct/Other fallback
+    # 3. Direct fallback
     if other_candidates:
-        return other_candidates[0][0], "video"
+        return encode_url(other_candidates[0][0]), "video"
 
     return None, None
 
 def extract_pdf_urls(class_pdf_list: list) -> list:
-    """Handles both comma-separated and list formats of PDF links."""
     results = []
     for item in class_pdf_list:
         raw_url = item.get("url") or item.get("uploadPdf") or ""
         item_name = item.get("name")
-        # Split by comma in case multiple URLs are merged into a single string
         for u in raw_url.split(","):
             u = u.strip().rstrip(",")
             if u.startswith("http"):
-                results.append((u, item_name))
+                results.append((encode_url(u), item_name))
     return results
 
 def load_tasks_from_json(filepath: str) -> list:
@@ -116,11 +140,9 @@ def load_tasks_from_json(filepath: str) -> list:
     with open(filepath, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    # Course batch title
     course_info = data.get("course", {})
     batch_title = course_info.get("title", "SELECTION BATCH 12.0")
 
-    # Classes array
     classes_root = data.get("classes", {})
     if isinstance(classes_root, dict):
         topic_groups = classes_root.get("classes", [])
@@ -157,7 +179,7 @@ def load_tasks_from_json(filepath: str) -> list:
                 if p_name and p_name.strip():
                     base_name = clean_filename(unquote(p_name.strip()))
                 else:
-                    path_name = os.path.basename(urlparse(p_url).path)
+                    path_name = os.path.basename(urlsplit(p_url).path)
                     base_name = clean_filename(unquote(path_name))
                     if not base_name or not base_name.lower().endswith(".pdf"):
                         base_name = clean_filename(f"{cls_title} Part {idx+1}")
@@ -182,37 +204,51 @@ async def get_completed_items(client: Client, bot_username: str) -> tuple[set, s
 
     print("🔄 Progress sync kar rahe hain (Saved Messages + Bot Chat)...")
 
+    # 1. Saved Messages ("me") se sync
     try:
         async for msg in client.get_chat_history("me", limit=3000):
-            if msg.text and msg.text.startswith(TAG_PREFIX):
-                content = msg.text.replace(TAG_PREFIX, "").strip()
-                if "|" in content:
-                    parts = [p.strip() for p in content.split("|", 1)]
-                    if parts[0]:
-                        completed_urls.add(parts[0])
-                    if len(parts) > 1 and parts[1]:
-                        completed_filenames.add(parts[1])
-                elif content:
-                    completed_urls.add(content)
+            if not msg.text:
+                continue
+            text = msg.text.strip()
+
+            for prefix in TAG_PREFIXES:
+                if text.startswith(prefix):
+                    content = text[len(prefix):].strip()
+                    if "|" in content:
+                        parts = [p.strip() for p in content.split("|", 1)]
+                        if parts[0]:
+                            completed_urls.add(normalize_key(parts[0]))
+                        if len(parts) > 1 and parts[1]:
+                            completed_filenames.add(normalize_key(parts[1]))
+                    elif content:
+                        completed_urls.add(normalize_key(content))
+                    break
     except Exception as e:
         print(f"⚠️ Saved Messages read error: {e}")
 
+    # 2. Bot chat history se sync
     try:
-        async for msg in client.get_chat_history(bot_username, limit=1000):
+        async for msg in client.get_chat_history(bot_username, limit=1500):
             text = msg.text or msg.caption or ""
             match = re.search(r"uploaded to channel!\s*\(`([^`]+)`\)", text, re.I)
             if match:
                 f_name = match.group(1).strip()
-                completed_filenames.add(f_name)
+                completed_filenames.add(normalize_key(f_name))
+
+            if msg.video and msg.video.file_name:
+                completed_filenames.add(normalize_key(msg.video.file_name))
+            elif msg.document and msg.document.file_name:
+                completed_filenames.add(normalize_key(msg.document.file_name))
+
     except Exception as e:
         print(f"⚠️ Bot chat history scan error: {e}")
 
-    print(f"📊 Pehle se completed items: {len(completed_urls.union(completed_filenames))}")
+    print(f"📊 Pehle se completed tracked items: {len(completed_urls)} URLs | {len(completed_filenames)} Filenames")
     return completed_urls, completed_filenames
 
 async def mark_item_completed(client: Client, url: str, filename: str):
     try:
-        await client.send_message("me", f"{TAG_PREFIX} {url} | {filename}")
+        await client.send_message("me", f"{DEFAULT_TAG} {url} | {filename}")
     except Exception as e:
         print(f"⚠️ Saved Messages write error: {e}")
 
@@ -240,7 +276,7 @@ async def wait_for_bot_response(client: Client, bot_username: str, trigger_msg_i
                 ]):
                     return True
 
-                if any(w in text for w in ["error", "failed", "cannot download", "timed out", "file too large"]):
+                if any(w in text for w in ["error", "failed", "cannot download", "timed out", "file too large", "invalid url"]):
                     print(f"   ⚠️ Bot error: {text[:100]}")
                     return False
         except Exception as e:
@@ -271,16 +307,25 @@ async def main():
 
         completed_urls, completed_filenames = await get_completed_items(app, BOT_USERNAME)
 
-        pending_tasks = [
-            t for t in tasks
-            if t["url"] not in completed_urls and t["filename"] not in completed_filenames
-        ]
-        print(f"🚀 Pending tasks to process: {len(pending_tasks)}")
+        # Smart duplicate skip check
+        pending_tasks = []
+        for t in tasks:
+            n_url = normalize_key(t["url"])
+            n_file = normalize_key(t["filename"])
+
+            # Agar URL ya Filename pehle se saved hai to skip ho jayega
+            if n_url in completed_urls or n_file in completed_filenames:
+                continue
+
+            pending_tasks.append(t)
+
+        print(f"🚀 Pending tasks to process (Remaining): {len(pending_tasks)}")
 
         for idx, task in enumerate(pending_tasks, 1):
             tag_icon = "🎬 [VIDEO]" if task["type"] == "video" else "📄 [PDF]"
             print(f"\n[{idx}/{len(pending_tasks)}] {tag_icon} Sending: {task['filename']}")
             print(f"    Topic: {task['topic']} | Batch: {task['batch']}")
+            print(f"    URL: {task['url']}")
 
             payload = f"{task['url']} | {task['filename']} | {task['topic']} | {task['batch']}"
 
@@ -292,21 +337,20 @@ async def main():
                 continue
 
             print("    ⏳ Waiting for uploader bot response...")
-            # PDFs are quick, videos may take longer
             timeout_limit = 1800 if task["type"] == "video" else 300
             success = await wait_for_bot_response(app, BOT_USERNAME, sent_msg.id, timeout=timeout_limit)
 
             if success:
                 print("    ✅ Upload confirmed!")
                 await mark_item_completed(app, task["url"], task["filename"])
-                completed_urls.add(task["url"])
-                completed_filenames.add(task["filename"])
+                completed_urls.add(normalize_key(task["url"]))
+                completed_filenames.add(normalize_key(task["filename"]))
             else:
                 print("    ❌ Failed or timeout on this item. Skipping to next...")
 
             await asyncio.sleep(2)
 
-        print("\n🎉 Sabhi topics ke video aur PDF tasks process ho gaye!")
+        print("\n🎉 Sabhi pending video aur PDF tasks process ho gaye!")
 
 if __name__ == "__main__":
     asyncio.run(main())
