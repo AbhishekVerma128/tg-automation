@@ -45,14 +45,14 @@ def clean_filename(name: str) -> str:
     return " ".join(name.split()).strip()
 
 def normalize_key(text: str) -> str:
-    """Case, extra spaces aur symbols normalize karta hai taaki duplicate check 100% accurate ho"""
+    """Duplicate checking ke liye text normalize karta hai"""
     if not text:
         return ""
     text = unquote(text.strip().lower())
     return re.sub(r'[^a-z0-9]', '', text)
 
 def clean_and_encode_url(url: str) -> str:
-    """Safe URL encoder: double-encoding aur invalid space issue fix karta hai"""
+    """Safe URL encoder: spaces, double-encoding aur trailing spaces fix karta hai"""
     url = url.strip().rstrip(",")
     if not url:
         return ""
@@ -106,7 +106,7 @@ def pick_best_video(cls: dict) -> tuple[str | None, str | None]:
                 return clean_and_encode_url(u), "m3u8"
         return clean_and_encode_url(m3u8_candidates[0][0]), "m3u8"
 
-    # 3. Direct/Other fallback
+    # 3. Direct fallback
     if other_candidates:
         return clean_and_encode_url(other_candidates[0][0]), "video"
 
@@ -298,6 +298,7 @@ async def main():
 
         completed_urls, completed_filenames = await get_completed_items(app, BOT_USERNAME)
 
+        # Smart duplicate filtering
         pending_tasks = []
         for t in tasks:
             n_url = normalize_key(t["url"])
@@ -310,7 +311,26 @@ async def main():
 
         print(f"🚀 Pending tasks to process (Remaining): {len(pending_tasks)}")
 
+        current_active_topic = None
+
         for idx, task in enumerate(pending_tasks, 1):
+            # ================= NEW TOPIC SEPARATOR MESSAGE =================
+            if task["topic"] != current_active_topic:
+                current_active_topic = task["topic"]
+                topic_banner = (
+                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"📂 **TOPIC: {current_active_topic.upper()}**\n"
+                    f"📚 Batch: {task['batch']}\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+                )
+                print(f"\n📢 [NEW TOPIC STARTED]: {current_active_topic}")
+                try:
+                    await app.send_message(BOT_USERNAME, topic_banner)
+                    await asyncio.sleep(3)  # Bot ko banner forward/post karne ka time
+                except Exception as e:
+                    print(f"⚠️ Topic header message error: {e}")
+
+            # ================= SEND VIDEO / PDF FILE =================
             tag_icon = "🎬 [VIDEO]" if task["type"] == "video" else "📄 [PDF]"
             print(f"\n[{idx}/{len(pending_tasks)}] {tag_icon} Sending: {task['filename']}")
             print(f"    Topic: {task['topic']} | Batch: {task['batch']}")
@@ -339,7 +359,7 @@ async def main():
 
             await asyncio.sleep(2)
 
-        print("\n🎉 Sabhi pending video aur PDF tasks process ho gaye!")
+        print("\n🎉 Sabhi topics ke video aur PDF tasks process ho gaye!")
 
 if __name__ == "__main__":
     asyncio.run(main())
