@@ -37,7 +37,6 @@ SESSION_STRING = os.environ.get("SESSION_STRING", "")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "@notescarrier_video_extractor_bot")
 JSON_FILE = os.environ.get("JSON_FILE", "selectionBatch12Updated.json")
 
-# History sync ke liye possible prefixes
 TAG_PREFIXES = ["[SEL12_DONE]", "[STATION_MASTER_DONE]", "[FEEDER_DONE]"]
 DEFAULT_TAG = "[SEL12_DONE]"
 
@@ -46,36 +45,28 @@ def clean_filename(name: str) -> str:
     return " ".join(name.split()).strip()
 
 def normalize_key(text: str) -> str:
-    """Case, extra spaces aur symbols normalize karta hai taaki match 100% accurate ho"""
+    """Case, extra spaces aur symbols normalize karta hai taaki duplicate check 100% accurate ho"""
     if not text:
         return ""
     text = unquote(text.strip().lower())
-    # sirf alphanumeric characters aur extensions compare karein
     return re.sub(r'[^a-z0-9]', '', text)
 
-def encode_url(url: str) -> str:
-    """
-    Spaces aur brackets ko %20, %28, %29 me encode karta hai 
-    taaki bot ko invalid URL error na aaye.
-    """
-    url = url.strip()
+def clean_and_encode_url(url: str) -> str:
+    """Safe URL encoder: double-encoding aur invalid space issue fix karta hai"""
+    url = url.strip().rstrip(",")
     if not url:
         return ""
     try:
+        url = unquote(url)
+        url = re.sub(r'\s+\.pdf$', '.pdf', url, flags=re.I)
         parts = urlsplit(url)
-        safe_path = quote(unquote(parts.path), safe="/:@!$&'()*+,;=-_~")
-        safe_query = quote(unquote(parts.query), safe="=&?/:@!$'()*+,;=-_~")
+        safe_path = quote(parts.path, safe="/:@!$&'()*+,;=-_~")
+        safe_query = quote(parts.query, safe="=&?/:@!$'()*+,;=-_~")
         return urlunsplit((parts.scheme, parts.netloc, safe_path, safe_query, parts.fragment))
     except Exception:
         return url.replace(" ", "%20")
 
 def pick_best_video(cls: dict) -> tuple[str | None, str | None]:
-    """
-    Priority:
-    1. MP4 (prefer 720p)
-    2. m3u8 (HLS playlist)
-    3. Other direct video links
-    """
     recs = cls.get("mp4Recordings", [])
     c_link = cls.get("class_link", "").strip()
 
@@ -105,19 +96,19 @@ def pick_best_video(cls: dict) -> tuple[str | None, str | None]:
     if mp4_candidates:
         for u, q in mp4_candidates:
             if "720" in q:
-                return encode_url(u), "mp4"
-        return encode_url(mp4_candidates[0][0]), "mp4"
+                return clean_and_encode_url(u), "mp4"
+        return clean_and_encode_url(mp4_candidates[0][0]), "mp4"
 
     # 2. m3u8 Fallback
     if m3u8_candidates:
         for u, q in m3u8_candidates:
             if "720" in q or "vod" in u.lower():
-                return encode_url(u), "m3u8"
-        return encode_url(m3u8_candidates[0][0]), "m3u8"
+                return clean_and_encode_url(u), "m3u8"
+        return clean_and_encode_url(m3u8_candidates[0][0]), "m3u8"
 
-    # 3. Direct fallback
+    # 3. Direct/Other fallback
     if other_candidates:
-        return encode_url(other_candidates[0][0]), "video"
+        return clean_and_encode_url(other_candidates[0][0]), "video"
 
     return None, None
 
@@ -129,7 +120,8 @@ def extract_pdf_urls(class_pdf_list: list) -> list:
         for u in raw_url.split(","):
             u = u.strip().rstrip(",")
             if u.startswith("http"):
-                results.append((encode_url(u), item_name))
+                clean_url = clean_and_encode_url(u)
+                results.append((clean_url, item_name))
     return results
 
 def load_tasks_from_json(filepath: str) -> list:
@@ -160,7 +152,7 @@ def load_tasks_from_json(filepath: str) -> list:
         for cls in class_items:
             cls_title = cls.get("title", "Lecture").strip()
 
-            # 1. Video task (MP4 preference > m3u8)
+            # 1. Video task
             v_url, v_fmt = pick_best_video(cls)
             if v_url:
                 v_filename = clean_filename(f"{cls_title}.mp4")
@@ -173,7 +165,7 @@ def load_tasks_from_json(filepath: str) -> list:
                     "filename": v_filename
                 })
 
-            # 2. PDF task(s) for this class
+            # 2. PDF task(s)
             pdf_list = extract_pdf_urls(cls.get("classPdf", []))
             for idx, (p_url, p_name) in enumerate(pdf_list):
                 if p_name and p_name.strip():
@@ -239,7 +231,6 @@ async def get_completed_items(client: Client, bot_username: str) -> tuple[set, s
                 completed_filenames.add(normalize_key(msg.video.file_name))
             elif msg.document and msg.document.file_name:
                 completed_filenames.add(normalize_key(msg.document.file_name))
-
     except Exception as e:
         print(f"⚠️ Bot chat history scan error: {e}")
 
@@ -307,13 +298,11 @@ async def main():
 
         completed_urls, completed_filenames = await get_completed_items(app, BOT_USERNAME)
 
-        # Smart duplicate skip check
         pending_tasks = []
         for t in tasks:
             n_url = normalize_key(t["url"])
             n_file = normalize_key(t["filename"])
 
-            # Agar URL ya Filename pehle se saved hai to skip ho jayega
             if n_url in completed_urls or n_file in completed_filenames:
                 continue
 
