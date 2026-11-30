@@ -45,26 +45,30 @@ def clean_filename(name: str) -> str:
     return " ".join(name.split()).strip()
 
 def normalize_key(text: str) -> str:
-    """Duplicate checking ke liye text normalize karta hai"""
+    """Duplicate skip check ke liye text normalize karta hai"""
     if not text:
         return ""
     text = unquote(text.strip().lower())
     return re.sub(r'[^a-z0-9]', '', text)
 
-def clean_and_encode_url(url: str) -> str:
-    """Safe URL encoder: spaces, double-encoding aur trailing spaces fix karta hai"""
-    url = url.strip().rstrip(",")
-    if not url:
+def encode_url_safely(raw_url: str) -> str:
+    """
+    Spaces aur brackets ko safely percent-encode karta hai
+    bina original file name ya underscores ko chhede.
+    """
+    raw_url = raw_url.strip().rstrip(",")
+    if not raw_url:
         return ""
     try:
-        url = unquote(url)
-        url = re.sub(r'\s+\.pdf$', '.pdf', url, flags=re.I)
-        parts = urlsplit(url)
-        safe_path = quote(parts.path, safe="/:@!$&'()*+,;=-_~")
-        safe_query = quote(parts.query, safe="=&?/:@!$'()*+,;=-_~")
-        return urlunsplit((parts.scheme, parts.netloc, safe_path, safe_query, parts.fragment))
+        parts = urlsplit(raw_url)
+        # pehle unquote karenge taaki double encoding (%2520) na ho
+        decoded_path = unquote(parts.path)
+        # safe characters me '/', underscores, aur standard symbols allow hain
+        encoded_path = quote(decoded_path, safe="/:@!$&'()*+,;=-_~")
+        encoded_query = quote(unquote(parts.query), safe="=&?/:@!$'()*+,;=-_~")
+        return urlunsplit((parts.scheme, parts.netloc, encoded_path, encoded_query, parts.fragment))
     except Exception:
-        return url.replace(" ", "%20")
+        return raw_url.replace(" ", "%20")
 
 def pick_best_video(cls: dict) -> tuple[str | None, str | None]:
     recs = cls.get("mp4Recordings", [])
@@ -96,19 +100,19 @@ def pick_best_video(cls: dict) -> tuple[str | None, str | None]:
     if mp4_candidates:
         for u, q in mp4_candidates:
             if "720" in q:
-                return clean_and_encode_url(u), "mp4"
-        return clean_and_encode_url(mp4_candidates[0][0]), "mp4"
+                return encode_url_safely(u), "mp4"
+        return encode_url_safely(mp4_candidates[0][0]), "mp4"
 
     # 2. m3u8 Fallback
     if m3u8_candidates:
         for u, q in m3u8_candidates:
             if "720" in q or "vod" in u.lower():
-                return clean_and_encode_url(u), "m3u8"
-        return clean_and_encode_url(m3u8_candidates[0][0]), "m3u8"
+                return encode_url_safely(u), "m3u8"
+        return encode_url_safely(m3u8_candidates[0][0]), "m3u8"
 
-    # 3. Direct fallback
+    # 3. Direct/Other fallback
     if other_candidates:
-        return clean_and_encode_url(other_candidates[0][0]), "video"
+        return encode_url_safely(other_candidates[0][0]), "video"
 
     return None, None
 
@@ -120,7 +124,7 @@ def extract_pdf_urls(class_pdf_list: list) -> list:
         for u in raw_url.split(","):
             u = u.strip().rstrip(",")
             if u.startswith("http"):
-                clean_url = clean_and_encode_url(u)
+                clean_url = encode_url_safely(u)
                 results.append((clean_url, item_name))
     return results
 
@@ -234,7 +238,7 @@ async def get_completed_items(client: Client, bot_username: str) -> tuple[set, s
     except Exception as e:
         print(f"⚠️ Bot chat history scan error: {e}")
 
-    print(f"📊 Pehle se completed tracked items: {len(completed_urls)} URLs | {len(completed_filenames)} Filenames")
+    print(f"📊 Pehle se completed tracked: {len(completed_urls)} URLs | {len(completed_filenames)} Filenames")
     return completed_urls, completed_filenames
 
 async def mark_item_completed(client: Client, url: str, filename: str):
@@ -267,7 +271,7 @@ async def wait_for_bot_response(client: Client, bot_username: str, trigger_msg_i
                 ]):
                     return True
 
-                if any(w in text for w in ["error", "failed", "cannot download", "timed out", "file too large", "invalid url"]):
+                if any(w in text for w in ["error", "failed", "cannot download", "timed out", "file too large", "invalid url", "nahi mil paayi"]):
                     print(f"   ⚠️ Bot error: {text[:100]}")
                     return False
         except Exception as e:
@@ -298,7 +302,7 @@ async def main():
 
         completed_urls, completed_filenames = await get_completed_items(app, BOT_USERNAME)
 
-        # Smart duplicate filtering
+        # Smart duplicate skip
         pending_tasks = []
         for t in tasks:
             n_url = normalize_key(t["url"])
@@ -314,7 +318,7 @@ async def main():
         current_active_topic = None
 
         for idx, task in enumerate(pending_tasks, 1):
-            # ================= NEW TOPIC SEPARATOR MESSAGE =================
+            # ================= NEW TOPIC SEPARATOR =================
             if task["topic"] != current_active_topic:
                 current_active_topic = task["topic"]
                 topic_banner = (
@@ -326,15 +330,15 @@ async def main():
                 print(f"\n📢 [NEW TOPIC STARTED]: {current_active_topic}")
                 try:
                     await app.send_message(BOT_USERNAME, topic_banner)
-                    await asyncio.sleep(3)  # Bot ko banner forward/post karne ka time
+                    await asyncio.sleep(3)
                 except Exception as e:
                     print(f"⚠️ Topic header message error: {e}")
 
-            # ================= SEND VIDEO / PDF FILE =================
+            # ================= SEND TASK =================
             tag_icon = "🎬 [VIDEO]" if task["type"] == "video" else "📄 [PDF]"
             print(f"\n[{idx}/{len(pending_tasks)}] {tag_icon} Sending: {task['filename']}")
             print(f"    Topic: {task['topic']} | Batch: {task['batch']}")
-            print(f"    URL: {task['url']}")
+            print(f"    Encoded URL: {task['url']}")
 
             payload = f"{task['url']} | {task['filename']} | {task['topic']} | {task['batch']}"
 
@@ -359,7 +363,7 @@ async def main():
 
             await asyncio.sleep(2)
 
-        print("\n🎉 Sabhi topics ke video aur PDF tasks process ho gaye!")
+        print("\n🎉 Sabhi pending video aur PDF tasks process ho gaye!")
 
 if __name__ == "__main__":
     asyncio.run(main())
