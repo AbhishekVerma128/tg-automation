@@ -1,32 +1,180 @@
 import asyncio
 import os
+import math
 import time
+import functools
+import inspect
+import io
+import logging
 import threading
+from hashlib import md5
+from pathlib import PurePath
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Pyrogram's synchronous wrappers expect a current loop during import.
+# Pyrogram synchronous loop handling
 try:
     asyncio.get_event_loop()
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
+# --- RENDER PORT BINDING (HEALTH CHECK) ---
 class Ping(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"running")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"running")
+
     def log_message(self, *a):
         pass
 
 def keep_port_open():
-    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Ping).serve_forever()
+    port = int(os.environ.get("PORT", 10000))
+    HTTPServer(("0.0.0.0", port), Ping).serve_forever()
 
 threading.Thread(target=keep_port_open, daemon=True).start()
 
-
-from pyrogram import Client
+# --- PYROGRAM & FAST UPLOADER LOGIC ---
+from pyrogram import Client, raw
+from pyrogram.session import Session
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, ChatForwardsRestricted
 
+log = logging.getLogger(__name__)
 
+async def fast_save_file(
+    client: Client,
+    path,
+    file_id=None,
+    file_part=0,
+    progress=None,
+    progress_args=(),
+    max_workers=4
+):
+    """Pyrogram parallel multi-connection MTProto file uploader."""
+    if path is None:
+        return None
+
+    part_size = 512 * 1024  # 512 KB per chunk (Telegram limit)
+
+    if isinstance(path, (str, PurePath)):
+        fp = open(path, "rb")
+    elif isinstance(path, io.IOBase):
+        fp = path
+    else:
+        raise ValueError("Invalid file. Expected file path or binary pointer")
+
+    file_name = getattr(fp, "name", "file.mp4")
+    fp.seek(0, os.SEEK_END)
+    file_size = fp.tell()
+    fp.seek(0)
+
+    if file_size == 0:
+        if isinstance(path, (str, PurePath)):
+            fp.close()
+        raise ValueError("File size is 0 bytes")
+
+    file_total_parts = int(math.ceil(file_size / part_size))
+    is_big = file_size > 10 * 1024 * 1024
+    file_id = file_id or client.rnd_id()
+    md5_sum = md5() if not is_big else None
+
+    workers_count = min(max_workers, file_total_parts) if is_big else 1
+
+    dc_id = await client.storage.dc_id()
+    auth_key = await client.storage.auth_key()
+    test_mode = await client.storage.test_mode()
+
+    session = Session(client, dc_id, auth_key, test_mode, is_media=True)
+    await session.start()
+
+    queue = asyncio.Queue(workers_count * 2)
+    uploaded_parts = 0
+    progress_lock = asyncio.Lock()
+
+    async def worker():
+        nonlocal uploaded_parts
+        while True:
+            item = await queue.get()
+            if item is None:
+                queue.task_done()
+                break
+            part_num, chunk_bytes = item
+            try:
+                if is_big:
+                    rpc = raw.functions.upload.SaveBigFilePart(
+                        file_id=file_id,
+                        file_part=part_num,
+                        file_total_parts=file_total_parts,
+                        bytes=chunk_bytes
+                    )
+                else:
+                    rpc = raw.functions.upload.SaveFilePart(
+                        file_id=file_id,
+                        file_part=part_num,
+                        bytes=chunk_bytes
+                    )
+                await session.invoke(rpc)
+
+                async with progress_lock:
+                    uploaded_parts += 1
+                    current = min(uploaded_parts * part_size, file_size)
+
+                if progress:
+                    func = functools.partial(progress, current, file_size, *progress_args)
+                    if inspect.iscoroutinefunction(progress):
+                        await func()
+                    else:
+                        await client.loop.run_in_executor(client.executor, func)
+            except Exception as e:
+                log.exception("Upload chunk failed: %s", e)
+                raise
+            finally:
+                queue.task_done()
+
+    workers = [
+        client.loop.create_task(worker())
+        for _ in range(workers_count)
+    ]
+
+    try:
+        current_part = 0
+        while True:
+            chunk = fp.read(part_size)
+            if not chunk:
+                break
+            if not is_big:
+                md5_sum.update(chunk)
+            await queue.put((current_part, chunk))
+            current_part += 1
+
+        await queue.join()
+    finally:
+        for _ in workers:
+            await queue.put(None)
+        await asyncio.gather(*workers, return_exceptions=True)
+        await session.stop()
+        if isinstance(path, (str, PurePath)):
+            fp.close()
+
+    if is_big:
+        return raw.types.InputFileBig(
+            id=file_id,
+            parts=file_total_parts,
+            name=os.path.basename(file_name)
+        )
+    else:
+        md5_digest = "".join([hex(i)[2:].zfill(2) for i in md5_sum.digest()]) if md5_sum else ""
+        return raw.types.InputFile(
+            id=file_id,
+            parts=file_total_parts,
+            name=os.path.basename(file_name),
+            md5_checksum=md5_digest
+        )
+
+# Pyrogram default save_file ko fast uploader se replace karna
+Client.save_file = fast_save_file
+
+# --- CONFIG & APP INITIALIZATION ---
 try:
     from config import API_ID, API_HASH
 except ImportError:
@@ -35,10 +183,10 @@ except ImportError:
 
 SESSION_STRING = os.environ.get("SESSION_STRING")
 
-SOURCE = -1005768125020   # yahan se download
-TARGET = -1006073707457   # yahan upload
+SOURCE = -1005768125020   # Source channel ID
+TARGET = -1006073707457   # Target channel ID
 DOWNLOAD_DIR = "downloads/"
-EDIT_EVERY = 5            # Telegram status har 5 sec me update
+EDIT_EVERY = 5            # Progress edit throttle (seconds)
 PHOTO_UPLOAD_TIMEOUT = 60
 
 MARKER = f"copierprogress{abs(SOURCE)}"
@@ -104,7 +252,7 @@ class Status:
 status = None
 
 
-async def progress(cur, total, label):
+async def progress(cur, total, label="Transfer"):
     if not total:
         return
     force = label != status.progress_label
@@ -158,7 +306,7 @@ async def send(m, chat_protected):
 
     cap = m.caption.html if m.caption else ""
 
-    # Restriction off ho toh seedha copy; block ho toh download + upload
+    # Agar forwards restricted nahi hain to seedha copy
     if not (chat_protected or m.has_protected_content):
         try:
             status.line = "⚡ Seedha copy ho raha hai"
@@ -172,11 +320,21 @@ async def send(m, chat_protected):
         print(f"skip {m.id}: unsupported media")
         return
 
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     status.start_transfer()
-    path = await app.download_media(m, file_name=DOWNLOAD_DIR,
-                                    progress=progress, progress_args=("📥 Download",))
+    path = await app.download_media(
+        m, 
+        file_name=DOWNLOAD_DIR,
+        progress=progress, 
+        progress_args=("📥 Download",)
+    )
+
+    if not path or not os.path.exists(path):
+        raise FileNotFoundError(f"Media download failed for message {m.id}")
+
     status.start_transfer()
     up = dict(progress=progress, progress_args=("📤 Upload",))
+    
     try:
         status.line = "📤 Upload ho raha hai..."
         await status.push(force=True)
@@ -190,7 +348,7 @@ async def send(m, chat_protected):
             await app.send_video(
                 TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
                 supports_streaming=True, file_name=m.document.file_name, **up)
-        elif m.document:  # PDF aur baaki files
+        elif m.document:
             await app.send_document(
                 TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
                 file_name=m.document.file_name, **up)
@@ -200,7 +358,7 @@ async def send(m, chat_protected):
                     app.send_photo(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up),
                     timeout=PHOTO_UPLOAD_TIMEOUT)
             except asyncio.TimeoutError:
-                status.line = "⏱️ Photo upload timeout; document ke roop mein bhej raha hoon..."
+                status.line = "⏱️ Photo timeout; document ki tarah bhej raha hoon..."
                 await status.push(force=True)
                 status.start_transfer()
                 await asyncio.wait_for(
@@ -212,7 +370,10 @@ async def send(m, chat_protected):
             await app.send_audio(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up)
     finally:
         if path and os.path.exists(path):
-            os.remove(path)
+            try:
+                os.remove(path)
+            except Exception:
+                pass
 
 
 async def main():
@@ -240,35 +401,3 @@ async def main():
                 status.last_id = m.id
                 status.line = "⏭️ Image skip ki"
                 await status.push(force=True)
-                print(f"skipped image {m.id} ({status.done}/{status.total})")
-                continue
-
-            ok = False
-            for attempt in range(1, 4):
-                try:
-                    await send(m, chat_protected)
-                    ok = True
-                    break
-                except FloodWait as e:
-                    status.line = f"⏸ FloodWait: {e.value}s ruk raha hoon"
-                    await status.push(force=True)
-                    await asyncio.sleep(e.value + 2)
-                except Exception as e:
-                    status.line = f"⚠️ Error (try {attempt}/3): {e!r}"[:300]
-                    await status.push(force=True)
-                    await asyncio.sleep(10)
-            status.done += 1
-            status.last_id = m.id
-            if not ok:
-                status.failed.append(m.id)
-            status.line = "✅ Ho gaya" if ok else f"❌ {m.id} skip kiya (3 baar fail)"
-            await status.push(force=True)
-            print(f"done {m.id} ({status.done}/{status.total})")
-
-        status.file = ""
-        status.line = "🎉 Sab copy ho gaya!"
-        await status.push(force=True)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
