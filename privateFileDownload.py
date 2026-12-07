@@ -161,6 +161,8 @@ async def send(m, chat_protected):
     status.start_transfer()
     up = dict(progress=progress, progress_args=("📤 Upload",))
     try:
+        status.line = "📤 Upload ho raha hai..."
+        await status.push(force=True)
         if m.video:
             await app.send_video(
                 TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
