@@ -13,7 +13,7 @@ from hashlib import md5
 from pathlib import PurePath
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Logging setup (Render logs ke liye)
+# Logging setup (Render logs me clean visibility ke liye)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 log = logging.getLogger(__name__)
 
@@ -52,9 +52,9 @@ async def fast_save_file(
     file_part=0,
     progress=None,
     progress_args=(),
-    max_workers=4
+    max_workers=2  # Non-premium accounts ke liye 2 workers ideal hain
 ):
-    """Pyrogram parallel multi-connection MTProto file uploader."""
+    """Pyrogram parallel MTProto file uploader with robust FloodWait retry."""
     if path is None:
         return None
 
@@ -103,37 +103,50 @@ async def fast_save_file(
                 queue.task_done()
                 break
             part_num, chunk_bytes = item
-            try:
-                if is_big:
-                    rpc = raw.functions.upload.SaveBigFilePart(
-                        file_id=file_id,
-                        file_part=part_num,
-                        file_total_parts=file_total_parts,
-                        bytes=chunk_bytes
-                    )
-                else:
-                    rpc = raw.functions.upload.SaveFilePart(
-                        file_id=file_id,
-                        file_part=part_num,
-                        bytes=chunk_bytes
-                    )
-                await session.invoke(rpc)
 
-                async with progress_lock:
-                    uploaded_parts += 1
-                    current = min(uploaded_parts * part_size, file_size)
-
-                if progress:
-                    func = functools.partial(progress, current, file_size, *progress_args)
-                    if inspect.iscoroutinefunction(progress):
-                        await func()
+            while True:
+                try:
+                    if is_big:
+                        rpc = raw.functions.upload.SaveBigFilePart(
+                            file_id=file_id,
+                            file_part=part_num,
+                            file_total_parts=file_total_parts,
+                            bytes=chunk_bytes
+                        )
                     else:
-                        await client.loop.run_in_executor(client.executor, func)
-            except Exception as e:
-                log.exception("Upload chunk failed: %s", e)
-                raise
-            finally:
-                queue.task_done()
+                        rpc = raw.functions.upload.SaveFilePart(
+                            file_id=file_id,
+                            file_part=part_num,
+                            bytes=chunk_bytes
+                        )
+                    await session.invoke(rpc)
+
+                    async with progress_lock:
+                        uploaded_parts += 1
+                        current = min(uploaded_parts * part_size, file_size)
+
+                    if progress:
+                        func = functools.partial(progress, current, file_size, *progress_args)
+                        if inspect.iscoroutinefunction(progress):
+                            await func()
+                        else:
+                            await client.loop.run_in_executor(client.executor, func)
+                    break  # Chunk success, inner retry loop end
+
+                except (FloodWait, Exception) as e:
+                    # FloodWait aur FloodPremiumWait retry handler
+                    wait_sec = getattr(e, "value", None)
+                    if wait_sec is not None:
+                        log.warning(f"FloodWait hit ({wait_sec}s) on part {part_num}. Sleeping...")
+                        await asyncio.sleep(wait_sec + 2)
+                    elif "FLOOD" in str(e).upper():
+                        log.warning(f"Flood throttle detected on part {part_num}. Sleeping 10s...")
+                        await asyncio.sleep(10)
+                    else:
+                        log.exception("Upload chunk failed: %s", e)
+                        raise e
+
+            queue.task_done()
 
     workers = [
         client.loop.create_task(worker())
@@ -175,7 +188,7 @@ async def fast_save_file(
             md5_checksum=md5_digest
         )
 
-# Replace Pyrogram save_file with fast parallel uploader
+# Pyrogram default save_file ko fast uploader se bind karna
 Client.save_file = fast_save_file
 
 # --- CONFIG & CREDENTIALS CHECK ---
@@ -456,7 +469,7 @@ async def main():
             for m in msgs:
                 status.file = file_name_of(m)
                 
-                # Image files skip logic
+                # Image skip logic
                 if is_image(m):
                     status.done += 1
                     status.last_id = m.id
@@ -465,7 +478,7 @@ async def main():
                     log.info(f"skipped image {m.id} ({status.done}/{status.total})")
                     continue
 
-                # HTML files (.html, .htm) skip logic
+                # HTML (.html, .htm) skip logic
                 if is_html(m):
                     status.done += 1
                     status.last_id = m.id
