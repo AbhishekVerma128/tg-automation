@@ -1,0 +1,203 @@
+import asyncio
+import os
+import time
+
+from pyrogram import Client
+from pyrogram.enums import ParseMode
+from pyrogram.errors import FloodWait, MessageNotModified
+
+try:
+    from config import API_ID, API_HASH
+except ImportError:
+    API_ID = 30029090
+    API_HASH = "814108c4c350f0fbf4925e3928d3fdb0"
+
+SESSION_STRING = os.environ.get("SESSION_STRING")
+
+SOURCE = -1005768125020   # yahan se download
+TARGET = -1006073707457   # yahan upload
+DOWNLOAD_DIR = "downloads/"
+EDIT_EVERY = 5            # Telegram status har 5 sec me update (FloodWait se bachne ke liye)
+
+# Saved Messages me ek hi message: pehli line resume ke liye, baaki live status
+MARKER = f"copierprogress{abs(SOURCE)}"
+
+app = Client("copier_user", api_id=int(API_ID), api_hash=API_HASH,
+             session_string=SESSION_STRING)
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def bar(pct, width=12):
+    filled = int(pct / 100 * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+class Status:
+    def __init__(self, msg, last_id):
+        self.msg = msg
+        self.last_id = last_id
+        self.done = 0
+        self.total = 0
+        self.file = ""
+        self.line = "Shuru ho raha hai..."
+        self.last_edit = 0
+        self.t0 = time.time()
+
+    def text(self):
+        return (f"{MARKER} {self.last_id}\n\n"
+                f"📦 Overall: {self.done}/{self.total}\n"
+                f"📄 {self.file}\n"
+                f"{self.line}\n\n"
+                f"(channel copier progress, delete mat karna)")
+
+    async def push(self, force=False):
+        now = time.time()
+        if not force and now - self.last_edit < EDIT_EVERY:
+            return
+        self.last_edit = now
+        try:
+            await self.msg.edit_text(self.text())
+        except MessageNotModified:
+            pass
+        except FloodWait as e:
+            if force:  # resume id save hona zaroori hai
+                await asyncio.sleep(e.value + 1)
+                await self.msg.edit_text(self.text())
+
+    def start_transfer(self):
+        self.t0 = time.time()
+
+
+status = None
+
+
+async def progress(cur, total, label):
+    if not total:
+        return
+    pct = cur * 100 / total
+    elapsed = max(time.time() - status.t0, 0.1)
+    speed = cur / elapsed
+    eta = int((total - cur) / speed) if speed else 0
+    status.line = (f"{label} {bar(pct)} {pct:.0f}%\n"
+                   f"{human(cur)} / {human(total)}\n"
+                   f"⚡ {human(speed)}/s  ⏳ ETA {eta // 60}m {eta % 60}s")
+    await status.push()
+
+
+async def load_marker():
+    async for m in app.search_messages("me", query=MARKER, limit=5):
+        if m.text and m.text.startswith(MARKER):
+            try:
+                return m, int(m.text.split()[1])
+            except (IndexError, ValueError):
+                pass
+    m = await app.send_message("me", f"{MARKER} 0\n(channel copier progress, delete mat karna)")
+    return m, 0
+
+
+def file_name_of(m):
+    media = m.video or m.document or m.audio
+    if media and getattr(media, "file_name", None):
+        return media.file_name
+    if m.photo:
+        return "photo"
+    return f"message {m.id}"
+
+
+async def send(m):
+    if not m.has_protected_content:
+        status.line = "⚡ Seedha copy ho raha hai"
+        await status.push()
+        await m.copy(TARGET)
+        return
+
+    cap = m.caption.html if m.caption else ""
+
+    if m.text:
+        await app.send_message(TARGET, m.text.html, parse_mode=ParseMode.HTML)
+        return
+
+    if not (m.video or m.document or m.photo or m.audio):
+        print(f"skip {m.id}: unsupported media")
+        return
+
+    status.start_transfer()
+    path = await app.download_media(m, file_name=DOWNLOAD_DIR,
+                                    progress=progress, progress_args=("📥 Download",))
+    status.start_transfer()
+    up = dict(progress=progress, progress_args=("📤 Upload",))
+    try:
+        if m.video:
+            await app.send_video(
+                TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
+                supports_streaming=True, duration=m.video.duration or 0,
+                width=m.video.width or 0, height=m.video.height or 0,
+                file_name=m.video.file_name, **up)
+        elif m.document and (m.document.mime_type or "").startswith("video/"):
+            await app.send_video(
+                TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
+                supports_streaming=True, file_name=m.document.file_name, **up)
+        elif m.document:  # PDF aur baaki files
+            await app.send_document(
+                TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
+                file_name=m.document.file_name, **up)
+        elif m.photo:
+            await app.send_photo(TARGET, path, caption=cap, parse_mode=ParseMode.HTML)
+        elif m.audio:
+            await app.send_audio(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up)
+    finally:
+        if path and os.path.exists(path):
+            os.remove(path)
+
+
+async def main():
+    global status
+    async with app:
+        src = await app.get_chat(SOURCE)
+        dst = await app.get_chat(TARGET)
+        print(f"Source: {src.title}  ->  Target: {dst.title}")
+
+        marker, start = await load_marker()
+        status = Status(marker, start)
+
+        msgs = [m async for m in app.get_chat_history(SOURCE)
+                if m.id > start and not m.service and not m.empty]
+        msgs.reverse()  # purane se naye
+        status.total = len(msgs)
+        status.line = f"{src.title} ➜ {dst.title}"
+        await status.push(force=True)
+
+        for m in msgs:
+            status.file = file_name_of(m)
+            for attempt in range(1, 4):
+                try:
+                    await send(m)
+                    break
+                except FloodWait as e:
+                    status.line = f"⏸ FloodWait: {e.value}s ruk raha hoon"
+                    await status.push(force=True)
+                    await asyncio.sleep(e.value + 2)
+                except Exception as e:
+                    status.line = f"⚠️ Error (try {attempt}/3): {e!r}"[:300]
+                    await status.push(force=True)
+                    await asyncio.sleep(10)
+            status.done += 1
+            status.last_id = m.id
+            status.line = "✅ Ho gaya"
+            await status.push(force=True)
+            print(f"done {m.id} ({status.done}/{status.total})")
+
+        status.file = ""
+        status.line = "🎉 Sab copy ho gaya!"
+        await status.push(force=True)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
