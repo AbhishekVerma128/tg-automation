@@ -1,10 +1,25 @@
 import asyncio
 import os
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Ping(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"running")
+    def log_message(self, *a):
+        pass
+
+def keep_port_open():
+    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Ping).serve_forever()
+
+threading.Thread(target=keep_port_open, daemon=True).start()
+
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, ChatForwardsRestricted
+
 
 try:
     from config import API_ID, API_HASH
