@@ -4,7 +4,7 @@ import time
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
-from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.errors import FloodWait, MessageNotModified, ChatForwardsRestricted
 
 try:
     from config import API_ID, API_HASH
@@ -17,9 +17,8 @@ SESSION_STRING = os.environ.get("SESSION_STRING")
 SOURCE = -1005768125020   # yahan se download
 TARGET = -1006073707457   # yahan upload
 DOWNLOAD_DIR = "downloads/"
-EDIT_EVERY = 5            # Telegram status har 5 sec me update (FloodWait se bachne ke liye)
+EDIT_EVERY = 5            # Telegram status har 5 sec me update
 
-# Saved Messages me ek hi message: pehli line resume ke liye, baaki live status
 MARKER = f"copierprogress{abs(SOURCE)}"
 
 app = Client("copier_user", api_id=int(API_ID), api_hash=API_HASH,
@@ -49,13 +48,16 @@ class Status:
         self.line = "Shuru ho raha hai..."
         self.last_edit = 0
         self.t0 = time.time()
+        self.failed = []
 
     def text(self):
         return (f"{MARKER} {self.last_id}\n\n"
                 f"📦 Overall: {self.done}/{self.total}\n"
                 f"📄 {self.file}\n"
-                f"{self.line}\n\n"
-                f"(channel copier progress, delete mat karna)")
+                f"{self.line}\n"
+                + (f"\n❌ Failed: {len(self.failed)} (ids: {', '.join(map(str, self.failed[-10:]))})\n"
+                   if self.failed else "")
+                + "\n(channel copier progress, delete mat karna)")
 
     async def push(self, force=False):
         now = time.time()
@@ -67,7 +69,7 @@ class Status:
         except MessageNotModified:
             pass
         except FloodWait as e:
-            if force:  # resume id save hona zaroori hai
+            if force:
                 await asyncio.sleep(e.value + 1)
                 await self.msg.edit_text(self.text())
 
@@ -111,18 +113,22 @@ def file_name_of(m):
     return f"message {m.id}"
 
 
-async def send(m):
-    if not m.has_protected_content:
-        status.line = "⚡ Seedha copy ho raha hai"
-        await status.push()
-        await m.copy(TARGET)
+async def send(m, chat_protected):
+    if m.text:
+        await app.send_message(TARGET, m.text.html, parse_mode=ParseMode.HTML)
         return
 
     cap = m.caption.html if m.caption else ""
 
-    if m.text:
-        await app.send_message(TARGET, m.text.html, parse_mode=ParseMode.HTML)
-        return
+    # Restriction off ho toh seedha copy; block ho toh download + upload
+    if not (chat_protected or m.has_protected_content):
+        try:
+            status.line = "⚡ Seedha copy ho raha hai"
+            await status.push()
+            await m.copy(TARGET)
+            return
+        except ChatForwardsRestricted:
+            pass
 
     if not (m.video or m.document or m.photo or m.audio):
         print(f"skip {m.id}: unsupported media")
@@ -162,23 +168,26 @@ async def main():
     async with app:
         src = await app.get_chat(SOURCE)
         dst = await app.get_chat(TARGET)
-        print(f"Source: {src.title}  ->  Target: {dst.title}")
+        chat_protected = bool(getattr(src, "has_protected_content", False))
+        print(f"Source: {src.title} -> Target: {dst.title} (protected: {chat_protected})")
 
         marker, start = await load_marker()
         status = Status(marker, start)
 
         msgs = [m async for m in app.get_chat_history(SOURCE)
                 if m.id > start and not m.service and not m.empty]
-        msgs.reverse()  # purane se naye
+        msgs.reverse()
         status.total = len(msgs)
         status.line = f"{src.title} ➜ {dst.title}"
         await status.push(force=True)
 
         for m in msgs:
             status.file = file_name_of(m)
+            ok = False
             for attempt in range(1, 4):
                 try:
-                    await send(m)
+                    await send(m, chat_protected)
+                    ok = True
                     break
                 except FloodWait as e:
                     status.line = f"⏸ FloodWait: {e.value}s ruk raha hoon"
@@ -190,7 +199,9 @@ async def main():
                     await asyncio.sleep(10)
             status.done += 1
             status.last_id = m.id
-            status.line = "✅ Ho gaya"
+            if not ok:
+                status.failed.append(m.id)
+            status.line = "✅ Ho gaya" if ok else f"❌ {m.id} skip kiya (3 baar fail)"
             await status.push(force=True)
             print(f"done {m.id} ({status.done}/{status.total})")
 
