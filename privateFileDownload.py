@@ -13,7 +13,7 @@ from hashlib import md5
 from pathlib import PurePath
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Logging setup (Render logs me clean visibility ke liye)
+# Logging setup (Render logs ke liye)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 log = logging.getLogger(__name__)
 
@@ -41,7 +41,6 @@ threading.Thread(target=keep_port_open, daemon=True).start()
 
 # --- PYROGRAM & FAST UPLOADER LOGIC ---
 from pyrogram import Client, raw
-from pyrogram.session import Session
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, ChatForwardsRestricted
 
@@ -52,13 +51,13 @@ async def fast_save_file(
     file_part=0,
     progress=None,
     progress_args=(),
-    max_workers=2  # Non-premium accounts ke liye 2 workers ideal hain
+    max_workers=2
 ):
-    """Pyrogram parallel MTProto file uploader with robust FloodWait retry."""
+    """Pyrogram parallel MTProto uploader reusing persistent client session."""
     if path is None:
         return None
 
-    part_size = 512 * 1024  # 512 KB per chunk
+    part_size = 512 * 1024  # 512 KB
 
     if isinstance(path, (str, PurePath)):
         fp = open(path, "rb")
@@ -82,14 +81,7 @@ async def fast_save_file(
     file_id = file_id or client.rnd_id()
     md5_sum = md5() if not is_big else None
 
-    workers_count = min(max_workers, file_total_parts) if is_big else 1
-
-    dc_id = await client.storage.dc_id()
-    auth_key = await client.storage.auth_key()
-    test_mode = await client.storage.test_mode()
-
-    session = Session(client, dc_id, auth_key, test_mode, is_media=True)
-    await session.start()
+    workers_count = 1 if not is_big else min(max_workers, file_total_parts)
 
     queue = asyncio.Queue(workers_count * 2)
     uploaded_parts = 0
@@ -119,7 +111,9 @@ async def fast_save_file(
                             file_part=part_num,
                             bytes=chunk_bytes
                         )
-                    await session.invoke(rpc)
+                    
+                    # Persistent client connection reuse (bar-baar handshake nahi hoga)
+                    await client.invoke(rpc)
 
                     async with progress_lock:
                         uploaded_parts += 1
@@ -131,16 +125,16 @@ async def fast_save_file(
                             await func()
                         else:
                             await client.loop.run_in_executor(client.executor, func)
-                    break  # Chunk success, inner retry loop end
+                    
+                    await asyncio.sleep(0.04)  # Flood throttle prevention
+                    break
 
-                except (FloodWait, Exception) as e:
-                    # FloodWait aur FloodPremiumWait retry handler
-                    wait_sec = getattr(e, "value", None)
-                    if wait_sec is not None:
-                        log.warning(f"FloodWait hit ({wait_sec}s) on part {part_num}. Sleeping...")
-                        await asyncio.sleep(wait_sec + 2)
-                    elif "FLOOD" in str(e).upper():
-                        log.warning(f"Flood throttle detected on part {part_num}. Sleeping 10s...")
+                except FloodWait as e:
+                    log.warning(f"FloodWait hit ({e.value}s) on part {part_num}. Sleeping...")
+                    await asyncio.sleep(e.value + 1)
+                except Exception as e:
+                    if "FLOOD" in str(e).upper():
+                        log.warning(f"Flood throttle on part {part_num}. Sleeping 10s...")
                         await asyncio.sleep(10)
                     else:
                         log.exception("Upload chunk failed: %s", e)
@@ -169,7 +163,6 @@ async def fast_save_file(
         for _ in workers:
             await queue.put(None)
         await asyncio.gather(*workers, return_exceptions=True)
-        await session.stop()
         if isinstance(path, (str, PurePath)):
             fp.close()
 
@@ -188,7 +181,7 @@ async def fast_save_file(
             md5_checksum=md5_digest
         )
 
-# Pyrogram default save_file ko fast uploader se bind karna
+# Pyrogram default save_file override
 Client.save_file = fast_save_file
 
 # --- CONFIG & CREDENTIALS CHECK ---
@@ -231,7 +224,7 @@ def bar(pct, width=12):
 
 
 def clean_caption(text: str) -> str:
-    """Description/caption se promotional link line ko cleanly remove karta hai."""
+    """Description/caption se promotional link line ko remove karta hai."""
     if not text:
         return ""
     cleaned = re.sub(
@@ -244,7 +237,7 @@ def clean_caption(text: str) -> str:
 
 
 class Status:
-    def __init__(self, msg, last_id):
+    def __init__(self, msg, last_id, initial_failed=None):
         self.msg = msg
         self.last_id = last_id
         self.done = 0
@@ -254,14 +247,16 @@ class Status:
         self.last_edit = 0
         self.t0 = time.time()
         self.progress_label = None
-        self.failed = []
+        self.failed = list(initial_failed) if initial_failed else []
 
     def text(self):
-        return (f"{MARKER} {self.last_id}\n\n"
+        failed_str = ",".join(map(str, self.failed))
+        return (f"{MARKER} {self.last_id}\n"
+                f"FAILED_IDS:{failed_str}\n\n"
                 f"📦 Overall: {self.done}/{self.total}\n"
                 f"📄 {self.file}\n"
                 f"{self.line}\n"
-                + (f"\n❌ Failed: {len(self.failed)} (ids: {', '.join(map(str, self.failed[-10:]))})\n"
+                + (f"\n❌ Pending Failed: {len(self.failed)} (ids: {', '.join(map(str, self.failed[-10:]))})\n"
                    if self.failed else "")
                 + "\n(channel copier progress, delete mat karna)")
 
@@ -306,11 +301,20 @@ async def load_marker():
     async for m in app.search_messages("me", query=MARKER, limit=5):
         if m.text and m.text.startswith(MARKER):
             try:
-                return m, int(m.text.split()[1])
+                lines = m.text.split("\n")
+                last_id = int(lines[0].split()[1])
+                failed_ids = []
+                for line in lines:
+                    if line.startswith("FAILED_IDS:"):
+                        raw_ids = line.replace("FAILED_IDS:", "").strip()
+                        if raw_ids:
+                            failed_ids = [int(x) for x in raw_ids.split(",") if x.isdigit()]
+                        break
+                return m, last_id, failed_ids
             except (IndexError, ValueError):
                 pass
-    m = await app.send_message("me", f"{MARKER} 0\n(channel copier progress, delete mat karna)")
-    return m, 0
+    m = await app.send_message("me", f"{MARKER} 0\nFAILED_IDS:\n(channel copier progress, delete mat karna)")
+    return m, 0, []
 
 
 def file_name_of(m):
@@ -335,7 +339,6 @@ def is_image(m):
 
 
 def is_html(m):
-    """Check karein ki file HTML format me hai ya nahi."""
     if not m.document:
         return False
     mime_type = (m.document.mime_type or "").lower()
@@ -350,7 +353,6 @@ async def send(m, chat_protected):
             await app.send_message(TARGET, cleaned_text, parse_mode=ParseMode.HTML)
         return
 
-    # Caption clean karna
     raw_cap = m.caption.html if m.caption else ""
     cap = clean_caption(raw_cap)
 
@@ -370,7 +372,6 @@ async def send(m, chat_protected):
     if not path or not os.path.exists(path):
         raise FileNotFoundError(f"Media download failed for message {m.id}")
 
-    # Video thumbnail download logic
     thumb_path = None
     if m.video and getattr(m.video, "thumbs", None):
         try:
@@ -456,12 +457,30 @@ async def main():
             chat_protected = bool(getattr(src, "has_protected_content", False))
             log.info(f"Source: {src.title} -> Target: {dst.title} (protected: {chat_protected})")
 
-            marker, start = await load_marker()
-            status = Status(marker, start)
+            marker, start, saved_failed = await load_marker()
+            status = Status(marker, start, initial_failed=saved_failed)
 
-            msgs = [m async for m in app.get_chat_history(SOURCE)
-                    if m.id > start and not m.service and not m.empty]
-            msgs.reverse()
+            # 1. PENDING FAILED MESSAGES FETCH (Priority execution on restart)
+            failed_msgs = []
+            if status.failed:
+                log.info(f"Retrying previously failed messages: {status.failed}")
+                status.line = f"🔄 Retrying {len(status.failed)} failed messages..."
+                await status.push(force=True)
+                for fid in list(status.failed):
+                    try:
+                        m_obj = await app.get_messages(SOURCE, fid)
+                        if m_obj and not m_obj.empty:
+                            failed_msgs.append(m_obj)
+                    except Exception as err:
+                        log.warning(f"Could not fetch failed msg {fid}: {err}")
+
+            # 2. NEW MESSAGES FETCH (start se aage waale)
+            new_msgs = [m async for m in app.get_chat_history(SOURCE)
+                        if m.id > start and not m.service and not m.empty]
+            new_msgs.reverse()
+
+            # Sabse pehle pending failed process honge, uske baad new messages
+            msgs = failed_msgs + [m for m in new_msgs if m.id not in status.failed]
             status.total = len(msgs)
             status.line = f"{src.title} ➜ {dst.title}"
             await status.push(force=True)
@@ -469,19 +488,25 @@ async def main():
             for m in msgs:
                 status.file = file_name_of(m)
                 
-                # Image skip logic
+                # Image check
                 if is_image(m):
                     status.done += 1
-                    status.last_id = m.id
+                    if m.id in status.failed:
+                        status.failed.remove(m.id)
+                    if m.id > status.last_id:
+                        status.last_id = m.id
                     status.line = "⏭️ Image skip ki"
                     await status.push(force=True)
                     log.info(f"skipped image {m.id} ({status.done}/{status.total})")
                     continue
 
-                # HTML (.html, .htm) skip logic
+                # HTML check
                 if is_html(m):
                     status.done += 1
-                    status.last_id = m.id
+                    if m.id in status.failed:
+                        status.failed.remove(m.id)
+                    if m.id > status.last_id:
+                        status.last_id = m.id
                     status.line = "⏭️ HTML file skip ki"
                     await status.push(force=True)
                     log.info(f"skipped html file {m.id} ({status.done}/{status.total})")
@@ -502,13 +527,24 @@ async def main():
                         await status.push(force=True)
                         log.warning(f"Error on message {m.id} attempt {attempt}: {e}")
                         await asyncio.sleep(10)
+
                 status.done += 1
-                status.last_id = m.id
-                if not ok:
-                    status.failed.append(m.id)
-                status.line = "✅ Ho gaya" if ok else f"❌ {m.id} skip kiya (3 baar fail)"
+                
+                if ok:
+                    # Agar success hua toh failed list se hatayenge
+                    if m.id in status.failed:
+                        status.failed.remove(m.id)
+                    if m.id > status.last_id:
+                        status.last_id = m.id
+                    status.line = "✅ Ho gaya"
+                else:
+                    # Agar fail hua toh failed list me add karenge aur last_id ko aage nahi badhayenge
+                    if m.id not in status.failed:
+                        status.failed.append(m.id)
+                    status.line = f"❌ {m.id} failed (added to retry list)"
+
                 await status.push(force=True)
-                log.info(f"done {m.id} ({status.done}/{status.total})")
+                log.info(f"Status for {m.id}: {'Success' if ok else 'Failed'} ({status.done}/{status.total})")
 
             status.file = ""
             status.line = "🎉 Sab copy ho gaya!"
