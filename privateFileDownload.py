@@ -221,13 +221,11 @@ def clean_caption(text: str) -> str:
     """Description/caption se promotional link line ko cleanly remove karta hai."""
     if not text:
         return ""
-    # Regex: 'Extracted By: ...' line ko match karke remove karega
     cleaned = re.sub(
         r"(?i)(?:<b>)?Extracted\s+By\s*:\s*(?:</b>)?\s*(?:<a[^>]*>)?https?://t\.me/upsi_vidyagram_batch(?:</a>)?\s*",
         "",
         text
     )
-    # Extra trailing ya leading empty lines ko clean karega
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -323,6 +321,15 @@ def is_image(m):
     )
 
 
+def is_html(m):
+    """Check karein ki file HTML format me hai ya nahi."""
+    if not m.document:
+        return False
+    mime_type = (m.document.mime_type or "").lower()
+    file_name = (m.document.file_name or "").lower()
+    return mime_type == "text/html" or file_name.endswith((".html", ".htm"))
+
+
 async def send(m, chat_protected):
     if m.text:
         cleaned_text = clean_caption(m.text.html)
@@ -334,8 +341,6 @@ async def send(m, chat_protected):
     raw_cap = m.caption.html if m.caption else ""
     cap = clean_caption(raw_cap)
 
-    # Agar forwarding restricted na hoti aur caption same rehta toh copy kar sakte the,
-    # lekin caption modify karna hai isliye direct copy skip karke re-upload karega
     if not (m.video or m.document or m.photo or m.audio):
         log.info(f"skip {m.id}: unsupported media")
         return
@@ -352,6 +357,16 @@ async def send(m, chat_protected):
     if not path or not os.path.exists(path):
         raise FileNotFoundError(f"Media download failed for message {m.id}")
 
+    # Video thumbnail download logic
+    thumb_path = None
+    if m.video and getattr(m.video, "thumbs", None):
+        try:
+            thumb_obj = m.video.thumbs[-1]
+            thumb_path = await app.download_media(thumb_obj.file_id, file_name=DOWNLOAD_DIR)
+        except Exception as e:
+            log.warning(f"Thumbnail download fail hua: {e}")
+            thumb_path = None
+
     status.start_transfer()
     up = dict(progress=progress, progress_args=("📤 Upload",))
     
@@ -361,13 +376,31 @@ async def send(m, chat_protected):
         if m.video:
             await app.send_video(
                 TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
-                supports_streaming=True, duration=m.video.duration or 0,
-                width=m.video.width or 0, height=m.video.height or 0,
+                supports_streaming=True, 
+                duration=m.video.duration or 0,
+                width=m.video.width or 0, 
+                height=m.video.height or 0,
+                thumb=thumb_path,
                 file_name=m.video.file_name, **up)
         elif m.document and (m.document.mime_type or "").startswith("video/"):
+            doc_thumb = None
+            if getattr(m.document, "thumbs", None):
+                try:
+                    doc_thumb = await app.download_media(m.document.thumbs[-1].file_id, file_name=DOWNLOAD_DIR)
+                except Exception:
+                    doc_thumb = None
+
             await app.send_video(
                 TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
-                supports_streaming=True, file_name=m.document.file_name, **up)
+                supports_streaming=True, 
+                thumb=doc_thumb,
+                file_name=m.document.file_name, **up)
+
+            if doc_thumb and os.path.exists(doc_thumb):
+                try:
+                    os.remove(doc_thumb)
+                except Exception:
+                    pass
         elif m.document:
             await app.send_document(
                 TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
@@ -394,6 +427,11 @@ async def send(m, chat_protected):
                 os.remove(path)
             except Exception:
                 pass
+        if thumb_path and os.path.exists(thumb_path):
+            try:
+                os.remove(thumb_path)
+            except Exception:
+                pass
 
 
 async def main():
@@ -417,12 +455,23 @@ async def main():
 
             for m in msgs:
                 status.file = file_name_of(m)
+                
+                # Image files skip logic
                 if is_image(m):
                     status.done += 1
                     status.last_id = m.id
                     status.line = "⏭️ Image skip ki"
                     await status.push(force=True)
                     log.info(f"skipped image {m.id} ({status.done}/{status.total})")
+                    continue
+
+                # HTML files (.html, .htm) skip logic
+                if is_html(m):
+                    status.done += 1
+                    status.last_id = m.id
+                    status.line = "⏭️ HTML file skip ki"
+                    await status.push(force=True)
+                    log.info(f"skipped html file {m.id} ({status.done}/{status.total})")
                     continue
 
                 ok = False
