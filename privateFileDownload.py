@@ -7,17 +7,20 @@ import inspect
 import io
 import logging
 import threading
+import sys
 from hashlib import md5
 from pathlib import PurePath
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Pyrogram synchronous loop handling
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
+# Logging setup (Render logs me saaf dikhega)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+log = logging.getLogger(__name__)
 
-# --- RENDER PORT BINDING (HEALTH CHECK) ---
+# --- PYTHON 3.10+ SAFE EVENT LOOP SETUP ---
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
+# --- RENDER PORT BINDING (HEALTH CHECK SERVER) ---
 class Ping(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -29,7 +32,9 @@ class Ping(BaseHTTPRequestHandler):
 
 def keep_port_open():
     port = int(os.environ.get("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), Ping).serve_forever()
+    server = HTTPServer(("0.0.0.0", port), Ping)
+    log.info(f"Ping server listening on port {port}")
+    server.serve_forever()
 
 threading.Thread(target=keep_port_open, daemon=True).start()
 
@@ -38,8 +43,6 @@ from pyrogram import Client, raw
 from pyrogram.session import Session
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, ChatForwardsRestricted
-
-log = logging.getLogger(__name__)
 
 async def fast_save_file(
     client: Client,
@@ -54,7 +57,7 @@ async def fast_save_file(
     if path is None:
         return None
 
-    part_size = 512 * 1024  # 512 KB per chunk (Telegram limit)
+    part_size = 512 * 1024  # 512 KB per chunk
 
     if isinstance(path, (str, PurePath)):
         fp = open(path, "rb")
@@ -171,10 +174,10 @@ async def fast_save_file(
             md5_checksum=md5_digest
         )
 
-# Pyrogram default save_file ko fast uploader se replace karna
+# Replace Pyrogram save_file with fast parallel uploader
 Client.save_file = fast_save_file
 
-# --- CONFIG & APP INITIALIZATION ---
+# --- CONFIG & CREDENTIALS CHECK ---
 try:
     from config import API_ID, API_HASH
 except ImportError:
@@ -183,10 +186,16 @@ except ImportError:
 
 SESSION_STRING = os.environ.get("SESSION_STRING")
 
-SOURCE = -1005768125020   # Source channel ID
-TARGET = -1006073707457   # Target channel ID
+if not SESSION_STRING:
+    log.error("CRITICAL ERROR: 'SESSION_STRING' environment variable nahi mila! Render Environment me add karein.")
+    # Loop chalu rakhein taaki health check fail na ho aur logs render me dekh sakein
+    time.sleep(3600)
+    sys.exit(1)
+
+SOURCE = -1005768125020   # yahan se download
+TARGET = -1006073707457   # yahan upload
 DOWNLOAD_DIR = "downloads/"
-EDIT_EVERY = 5            # Progress edit throttle (seconds)
+EDIT_EVERY = 5
 PHOTO_UPLOAD_TIMEOUT = 60
 
 MARKER = f"copierprogress{abs(SOURCE)}"
@@ -306,7 +315,6 @@ async def send(m, chat_protected):
 
     cap = m.caption.html if m.caption else ""
 
-    # Agar forwards restricted nahi hain to seedha copy
     if not (chat_protected or m.has_protected_content):
         try:
             status.line = "⚡ Seedha copy ho raha hai"
@@ -317,7 +325,7 @@ async def send(m, chat_protected):
             pass
 
     if not (m.video or m.document or m.photo or m.audio):
-        print(f"skip {m.id}: unsupported media")
+        log.info(f"skip {m.id}: unsupported media")
         return
 
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
@@ -378,26 +386,64 @@ async def send(m, chat_protected):
 
 async def main():
     global status
-    async with app:
-        src = await app.get_chat(SOURCE)
-        dst = await app.get_chat(TARGET)
-        chat_protected = bool(getattr(src, "has_protected_content", False))
-        print(f"Source: {src.title} -> Target: {dst.title} (protected: {chat_protected})")
+    try:
+        async with app:
+            src = await app.get_chat(SOURCE)
+            dst = await app.get_chat(TARGET)
+            chat_protected = bool(getattr(src, "has_protected_content", False))
+            log.info(f"Source: {src.title} -> Target: {dst.title} (protected: {chat_protected})")
 
-        marker, start = await load_marker()
-        status = Status(marker, start)
+            marker, start = await load_marker()
+            status = Status(marker, start)
 
-        msgs = [m async for m in app.get_chat_history(SOURCE)
-                if m.id > start and not m.service and not m.empty]
-        msgs.reverse()
-        status.total = len(msgs)
-        status.line = f"{src.title} ➜ {dst.title}"
-        await status.push(force=True)
+            msgs = [m async for m in app.get_chat_history(SOURCE)
+                    if m.id > start and not m.service and not m.empty]
+            msgs.reverse()
+            status.total = len(msgs)
+            status.line = f"{src.title} ➜ {dst.title}"
+            await status.push(force=True)
 
-        for m in msgs:
-            status.file = file_name_of(m)
-            if is_image(m):
+            for m in msgs:
+                status.file = file_name_of(m)
+                if is_image(m):
+                    status.done += 1
+                    status.last_id = m.id
+                    status.line = "⏭️ Image skip ki"
+                    await status.push(force=True)
+                    log.info(f"skipped image {m.id} ({status.done}/{status.total})")
+                    continue
+
+                ok = False
+                for attempt in range(1, 4):
+                    try:
+                        await send(m, chat_protected)
+                        ok = True
+                        break
+                    except FloodWait as e:
+                        status.line = f"⏸ FloodWait: {e.value}s ruk raha hoon"
+                        await status.push(force=True)
+                        await asyncio.sleep(e.value + 2)
+                    except Exception as e:
+                        status.line = f"⚠️ Error (try {attempt}/3): {e!r}"[:300]
+                        await status.push(force=True)
+                        log.warning(f"Error on message {m.id} attempt {attempt}: {e}")
+                        await asyncio.sleep(10)
                 status.done += 1
                 status.last_id = m.id
-                status.line = "⏭️ Image skip ki"
+                if not ok:
+                    status.failed.append(m.id)
+                status.line = "✅ Ho gaya" if ok else f"❌ {m.id} skip kiya (3 baar fail)"
                 await status.push(force=True)
+                log.info(f"done {m.id} ({status.done}/{status.total})")
+
+            status.file = ""
+            status.line = "🎉 Sab copy ho gaya!"
+            await status.push(force=True)
+    except Exception as err:
+        log.exception(f"Fatal error in main loop: {err}")
+        # Crash loop se bachne ke liye thoda wait taaki logs dikh jayein
+        await asyncio.sleep(60)
+
+
+if __name__ == "__main__":
+    loop.run_until_complete(main())
