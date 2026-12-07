@@ -39,6 +39,7 @@ SOURCE = -1005768125020   # yahan se download
 TARGET = -1006073707457   # yahan upload
 DOWNLOAD_DIR = "downloads/"
 EDIT_EVERY = 5            # Telegram status har 5 sec me update
+PHOTO_UPLOAD_TIMEOUT = 60
 
 MARKER = f"copierprogress{abs(SOURCE)}"
 
@@ -178,7 +179,19 @@ async def send(m, chat_protected):
                 TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
                 file_name=m.document.file_name, **up)
         elif m.photo:
-            await app.send_photo(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up)
+            try:
+                await asyncio.wait_for(
+                    app.send_photo(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up),
+                    timeout=PHOTO_UPLOAD_TIMEOUT)
+            except asyncio.TimeoutError:
+                status.line = "⏱️ Photo upload timeout; document ke roop mein bhej raha hoon..."
+                await status.push(force=True)
+                status.start_transfer()
+                await asyncio.wait_for(
+                    app.send_document(
+                        TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
+                        file_name=os.path.basename(path), **up),
+                    timeout=PHOTO_UPLOAD_TIMEOUT)
         elif m.audio:
             await app.send_audio(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up)
     finally:
