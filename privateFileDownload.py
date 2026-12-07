@@ -4,6 +4,12 @@ import time
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+# Pyrogram's synchronous wrappers expect a current loop during import.
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 class Ping(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"running")
@@ -170,7 +176,7 @@ async def send(m, chat_protected):
                 TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
                 file_name=m.document.file_name, **up)
         elif m.photo:
-            await app.send_photo(TARGET, path, caption=cap, parse_mode=ParseMode.HTML)
+            await app.send_photo(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up)
         elif m.audio:
             await app.send_audio(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up)
     finally:
