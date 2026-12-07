@@ -70,6 +70,7 @@ class Status:
         self.line = "Shuru ho raha hai..."
         self.last_edit = 0
         self.t0 = time.time()
+        self.progress_label = None
         self.failed = []
 
     def text(self):
@@ -97,6 +98,7 @@ class Status:
 
     def start_transfer(self):
         self.t0 = time.time()
+        self.progress_label = None
 
 
 status = None
@@ -105,6 +107,8 @@ status = None
 async def progress(cur, total, label):
     if not total:
         return
+    force = label != status.progress_label
+    status.progress_label = label
     pct = cur * 100 / total
     elapsed = max(time.time() - status.t0, 0.1)
     speed = cur / elapsed
@@ -112,7 +116,7 @@ async def progress(cur, total, label):
     status.line = (f"{label} {bar(pct)} {pct:.0f}%\n"
                    f"{human(cur)} / {human(total)}\n"
                    f"⚡ {human(speed)}/s  ⏳ ETA {eta // 60}m {eta % 60}s")
-    await status.push()
+    await status.push(force=force)
 
 
 async def load_marker():
@@ -133,6 +137,18 @@ def file_name_of(m):
     if m.photo:
         return "photo"
     return f"message {m.id}"
+
+
+def is_image(m):
+    if m.photo:
+        return True
+    if not m.document:
+        return False
+    mime_type = (m.document.mime_type or "").lower()
+    file_name = (m.document.file_name or "").lower()
+    return mime_type.startswith("image/") or file_name.endswith(
+        (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff")
+    )
 
 
 async def send(m, chat_protected):
@@ -219,6 +235,14 @@ async def main():
 
         for m in msgs:
             status.file = file_name_of(m)
+            if is_image(m):
+                status.done += 1
+                status.last_id = m.id
+                status.line = "⏭️ Image skip ki"
+                await status.push(force=True)
+                print(f"skipped image {m.id} ({status.done}/{status.total})")
+                continue
+
             ok = False
             for attempt in range(1, 4):
                 try:
