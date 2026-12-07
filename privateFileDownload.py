@@ -8,11 +8,12 @@ import io
 import logging
 import threading
 import sys
+import re
 from hashlib import md5
 from pathlib import PurePath
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Logging setup (Render logs me saaf dikhega)
+# Logging setup (Render logs ke liye)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 log = logging.getLogger(__name__)
 
@@ -188,7 +189,6 @@ SESSION_STRING = os.environ.get("SESSION_STRING")
 
 if not SESSION_STRING:
     log.error("CRITICAL ERROR: 'SESSION_STRING' environment variable nahi mila! Render Environment me add karein.")
-    # Loop chalu rakhein taaki health check fail na ho aur logs render me dekh sakein
     time.sleep(3600)
     sys.exit(1)
 
@@ -215,6 +215,21 @@ def human(n):
 def bar(pct, width=12):
     filled = int(pct / 100 * width)
     return "█" * filled + "░" * (width - filled)
+
+
+def clean_caption(text: str) -> str:
+    """Description/caption se promotional link line ko cleanly remove karta hai."""
+    if not text:
+        return ""
+    # Regex: 'Extracted By: ...' line ko match karke remove karega
+    cleaned = re.sub(
+        r"(?i)(?:<b>)?Extracted\s+By\s*:\s*(?:</b>)?\s*(?:<a[^>]*>)?https?://t\.me/upsi_vidyagram_batch(?:</a>)?\s*",
+        "",
+        text
+    )
+    # Extra trailing ya leading empty lines ko clean karega
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 class Status:
@@ -310,20 +325,17 @@ def is_image(m):
 
 async def send(m, chat_protected):
     if m.text:
-        await app.send_message(TARGET, m.text.html, parse_mode=ParseMode.HTML)
+        cleaned_text = clean_caption(m.text.html)
+        if cleaned_text:
+            await app.send_message(TARGET, cleaned_text, parse_mode=ParseMode.HTML)
         return
 
-    cap = m.caption.html if m.caption else ""
+    # Caption clean karna
+    raw_cap = m.caption.html if m.caption else ""
+    cap = clean_caption(raw_cap)
 
-    if not (chat_protected or m.has_protected_content):
-        try:
-            status.line = "⚡ Seedha copy ho raha hai"
-            await status.push()
-            await m.copy(TARGET)
-            return
-        except ChatForwardsRestricted:
-            pass
-
+    # Agar forwarding restricted na hoti aur caption same rehta toh copy kar sakte the,
+    # lekin caption modify karna hai isliye direct copy skip karke re-upload karega
     if not (m.video or m.document or m.photo or m.audio):
         log.info(f"skip {m.id}: unsupported media")
         return
@@ -441,7 +453,6 @@ async def main():
             await status.push(force=True)
     except Exception as err:
         log.exception(f"Fatal error in main loop: {err}")
-        # Crash loop se bachne ke liye thoda wait taaki logs dikh jayein
         await asyncio.sleep(60)
 
 
