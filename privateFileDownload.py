@@ -58,11 +58,11 @@ async def fast_save_file(
     progress_args=(),
     max_workers=2
 ):
-    """Pyrogram parallel MTProto uploader reusing persistent client session."""
+    """Optimized parallel MTProto uploader with balanced rate-limit handling."""
     if path is None:
         return None
 
-    part_size = 512 * 1024  # 512 KB
+    part_size = 512 * 1024  # 512 KB per chunk (Telegram protocol limit)
 
     if isinstance(path, (str, PurePath)):
         fp = open(path, "rb")
@@ -131,19 +131,16 @@ async def fast_save_file(
                         else:
                             await client.loop.run_in_executor(client.executor, func)
                     
-                    await asyncio.sleep(0.04)
+                    # Smooth burst pacing (Telegram throttle trigger nahi hota)
+                    await asyncio.sleep(0.08)
                     break
 
                 except FloodWait as e:
-                    log.warning(f"FloodWait hit ({e.value}s) on part {part_num}. Sleeping...")
+                    # Sirf Telegram ka required wait time sleep karein
                     await asyncio.sleep(e.value + 1)
                 except Exception as e:
-                    if "FLOOD" in str(e).upper():
-                        log.warning(f"Flood throttle on part {part_num}. Sleeping 10s...")
-                        await asyncio.sleep(10)
-                    else:
-                        log.exception("Upload chunk failed: %s", e)
-                        raise e
+                    log.exception("Upload chunk failed: %s", e)
+                    raise e
 
             queue.task_done()
 
@@ -352,7 +349,7 @@ def is_html(m):
 
 
 async def send(m, chat_protected):
-    # Fresh message ensure karna taaki FILE_REFERENCE_EXPIRED na ho
+    # Runtime context refresh: FILE_REFERENCE_EXPIRED se protection
     try:
         fresh_m = await app.get_messages(SOURCE, m.id)
         if fresh_m and not fresh_m.empty:
@@ -376,7 +373,6 @@ async def send(m, chat_protected):
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     status.start_transfer()
     
-    # Download with FileReferenceExpired retry handling
     path = None
     try:
         path = await app.download_media(
@@ -386,7 +382,7 @@ async def send(m, chat_protected):
             progress_args=("📥 Download",)
         )
     except FileReferenceExpired:
-        log.warning(f"FileReferenceExpired on {m.id}, refreshing message context and retrying...")
+        log.warning(f"FileReferenceExpired on {m.id}, refreshing context and retrying...")
         m = await app.get_messages(SOURCE, m.id)
         path = await app.download_media(
             m, 
@@ -395,12 +391,13 @@ async def send(m, chat_protected):
             progress_args=("📥 Download (Retry)",)
         )
 
-    # 0-byte check taaki fast_save_file crash na ho
+    # 0-byte corrupt download check
     if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
         if path and os.path.exists(path):
             os.remove(path)
         raise FileNotFoundError(f"Media download failed or is 0 bytes for message {m.id}")
 
+    # Video thumbnail extraction
     thumb_path = None
     if m.video and getattr(m.video, "thumbs", None):
         try:
@@ -489,7 +486,7 @@ async def main():
             marker, start, saved_failed = await load_marker()
             status = Status(marker, start, initial_failed=saved_failed)
 
-            # Sirf Message IDs collect karein taaki memory safe rahe aur file_reference expire na ho
+            # Sirf Message IDs collect karein taaki memory low rahe aur references expire na hon
             msg_ids_to_process = list(status.failed)
 
             async for m in app.get_chat_history(SOURCE):
@@ -503,7 +500,7 @@ async def main():
             await status.push(force=True)
 
             for mid in msg_ids_to_process:
-                # Runtime par fresh message fetch karein
+                # Fresh message runtime par load karein
                 try:
                     m = await app.get_messages(SOURCE, mid)
                 except Exception as e:
