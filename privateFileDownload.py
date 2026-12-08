@@ -1,19 +1,15 @@
 import asyncio
 import os
-import math
 import time
-import functools
-import inspect
 import io
 import logging
 import threading
 import sys
 import re
-from hashlib import md5
 from pathlib import PurePath
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Logging setup (Render logs me clean visibility ke liye)
+# Logging setup (Render console ke liye)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 log = logging.getLogger(__name__)
 
@@ -39,8 +35,8 @@ def keep_port_open():
 
 threading.Thread(target=keep_port_open, daemon=True).start()
 
-# --- PYROGRAM & FAST UPLOADER LOGIC ---
-from pyrogram import Client, raw
+# --- PYROGRAM IMPORTS ---
+from pyrogram import Client
 from pyrogram.enums import ParseMode
 from pyrogram.errors import (
     FloodWait,
@@ -48,143 +44,6 @@ from pyrogram.errors import (
     ChatForwardsRestricted,
     FileReferenceExpired
 )
-
-async def fast_save_file(
-    client: Client,
-    path,
-    file_id=None,
-    file_part=0,
-    progress=None,
-    progress_args=(),
-    max_workers=2
-):
-    """Optimized parallel MTProto uploader with balanced rate-limit handling."""
-    if path is None:
-        return None
-
-    part_size = 512 * 1024  # 512 KB per chunk (Telegram protocol limit)
-
-    if isinstance(path, (str, PurePath)):
-        fp = open(path, "rb")
-    elif isinstance(path, io.IOBase):
-        fp = path
-    else:
-        raise ValueError("Invalid file. Expected file path or binary pointer")
-
-    file_name = getattr(fp, "name", "file.mp4")
-    fp.seek(0, os.SEEK_END)
-    file_size = fp.tell()
-    fp.seek(0)
-
-    if file_size == 0:
-        if isinstance(path, (str, PurePath)):
-            fp.close()
-        raise ValueError("File size is 0 bytes")
-
-    file_total_parts = int(math.ceil(file_size / part_size))
-    is_big = file_size > 10 * 1024 * 1024
-    file_id = file_id or client.rnd_id()
-    md5_sum = md5() if not is_big else None
-
-    workers_count = 1 if not is_big else min(max_workers, file_total_parts)
-
-    queue = asyncio.Queue(workers_count * 2)
-    uploaded_parts = 0
-    progress_lock = asyncio.Lock()
-
-    async def worker():
-        nonlocal uploaded_parts
-        while True:
-            item = await queue.get()
-            if item is None:
-                queue.task_done()
-                break
-            part_num, chunk_bytes = item
-
-            while True:
-                try:
-                    if is_big:
-                        rpc = raw.functions.upload.SaveBigFilePart(
-                            file_id=file_id,
-                            file_part=part_num,
-                            file_total_parts=file_total_parts,
-                            bytes=chunk_bytes
-                        )
-                    else:
-                        rpc = raw.functions.upload.SaveFilePart(
-                            file_id=file_id,
-                            file_part=part_num,
-                            bytes=chunk_bytes
-                        )
-                    
-                    # Persistent client connection reuse
-                    await client.invoke(rpc)
-
-                    async with progress_lock:
-                        uploaded_parts += 1
-                        current = min(uploaded_parts * part_size, file_size)
-
-                    if progress:
-                        func = functools.partial(progress, current, file_size, *progress_args)
-                        if inspect.iscoroutinefunction(progress):
-                            await func()
-                        else:
-                            await client.loop.run_in_executor(client.executor, func)
-                    
-                    # Smooth burst pacing (Telegram throttle trigger nahi hota)
-                    await asyncio.sleep(0.08)
-                    break
-
-                except FloodWait as e:
-                    # Sirf Telegram ka required wait time sleep karein
-                    await asyncio.sleep(e.value + 1)
-                except Exception as e:
-                    log.exception("Upload chunk failed: %s", e)
-                    raise e
-
-            queue.task_done()
-
-    workers = [
-        client.loop.create_task(worker())
-        for _ in range(workers_count)
-    ]
-
-    try:
-        current_part = 0
-        while True:
-            chunk = fp.read(part_size)
-            if not chunk:
-                break
-            if not is_big:
-                md5_sum.update(chunk)
-            await queue.put((current_part, chunk))
-            current_part += 1
-
-        await queue.join()
-    finally:
-        for _ in workers:
-            await queue.put(None)
-        await asyncio.gather(*workers, return_exceptions=True)
-        if isinstance(path, (str, PurePath)):
-            fp.close()
-
-    if is_big:
-        return raw.types.InputFileBig(
-            id=file_id,
-            parts=file_total_parts,
-            name=os.path.basename(file_name)
-        )
-    else:
-        md5_digest = "".join([hex(i)[2:].zfill(2) for i in md5_sum.digest()]) if md5_sum else ""
-        return raw.types.InputFile(
-            id=file_id,
-            parts=file_total_parts,
-            name=os.path.basename(file_name),
-            md5_checksum=md5_digest
-        )
-
-# Pyrogram default save_file override
-Client.save_file = fast_save_file
 
 # --- CONFIG & CREDENTIALS CHECK ---
 try:
@@ -349,7 +208,7 @@ def is_html(m):
 
 
 async def send(m, chat_protected):
-    # Runtime context refresh: FILE_REFERENCE_EXPIRED se protection
+    # Context refresh taaki FileReferenceExpired na aaye
     try:
         fresh_m = await app.get_messages(SOURCE, m.id)
         if fresh_m and not fresh_m.empty:
@@ -382,7 +241,7 @@ async def send(m, chat_protected):
             progress_args=("📥 Download",)
         )
     except FileReferenceExpired:
-        log.warning(f"FileReferenceExpired on {m.id}, refreshing context and retrying...")
+        log.warning(f"FileReferenceExpired on {m.id}, refreshing context...")
         m = await app.get_messages(SOURCE, m.id)
         path = await app.download_media(
             m, 
@@ -391,13 +250,12 @@ async def send(m, chat_protected):
             progress_args=("📥 Download (Retry)",)
         )
 
-    # 0-byte corrupt download check
     if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
         if path and os.path.exists(path):
             os.remove(path)
         raise FileNotFoundError(f"Media download failed or is 0 bytes for message {m.id}")
 
-    # Video thumbnail extraction
+    # Video preview thumbnail
     thumb_path = None
     if m.video and getattr(m.video, "thumbs", None):
         try:
@@ -413,15 +271,22 @@ async def send(m, chat_protected):
     try:
         status.line = "📤 Upload ho raha hai..."
         await status.push(force=True)
+        
+        # Pyrogram Standard Uploads (No custom chunks)
         if m.video:
             await app.send_video(
-                TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
+                TARGET, 
+                video=path, 
+                caption=cap, 
+                parse_mode=ParseMode.HTML,
                 supports_streaming=True, 
                 duration=m.video.duration or 0,
                 width=m.video.width or 0, 
                 height=m.video.height or 0,
                 thumb=thumb_path,
-                file_name=m.video.file_name, **up)
+                file_name=m.video.file_name, 
+                **up
+            )
         elif m.document and (m.document.mime_type or "").startswith("video/"):
             doc_thumb = None
             if getattr(m.document, "thumbs", None):
@@ -431,10 +296,15 @@ async def send(m, chat_protected):
                     doc_thumb = None
 
             await app.send_video(
-                TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
+                TARGET, 
+                video=path, 
+                caption=cap, 
+                parse_mode=ParseMode.HTML,
                 supports_streaming=True, 
                 thumb=doc_thumb,
-                file_name=m.document.file_name, **up)
+                file_name=m.document.file_name, 
+                **up
+            )
 
             if doc_thumb and os.path.exists(doc_thumb):
                 try:
@@ -443,24 +313,36 @@ async def send(m, chat_protected):
                     pass
         elif m.document:
             await app.send_document(
-                TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
-                file_name=m.document.file_name, **up)
+                TARGET, 
+                document=path, 
+                caption=cap, 
+                parse_mode=ParseMode.HTML,
+                file_name=m.document.file_name, 
+                **up
+            )
         elif m.photo:
             try:
                 await asyncio.wait_for(
-                    app.send_photo(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up),
-                    timeout=PHOTO_UPLOAD_TIMEOUT)
+                    app.send_photo(TARGET, photo=path, caption=cap, parse_mode=ParseMode.HTML, **up),
+                    timeout=PHOTO_UPLOAD_TIMEOUT
+                )
             except asyncio.TimeoutError:
                 status.line = "⏱️ Photo timeout; document ki tarah bhej raha hoon..."
                 await status.push(force=True)
                 status.start_transfer()
                 await asyncio.wait_for(
                     app.send_document(
-                        TARGET, path, caption=cap, parse_mode=ParseMode.HTML,
-                        file_name=os.path.basename(path), **up),
-                    timeout=PHOTO_UPLOAD_TIMEOUT)
+                        TARGET, 
+                        document=path, 
+                        caption=cap, 
+                        parse_mode=ParseMode.HTML,
+                        file_name=os.path.basename(path), 
+                        **up
+                    ),
+                    timeout=PHOTO_UPLOAD_TIMEOUT
+                )
         elif m.audio:
-            await app.send_audio(TARGET, path, caption=cap, parse_mode=ParseMode.HTML, **up)
+            await app.send_audio(TARGET, audio=path, caption=cap, parse_mode=ParseMode.HTML, **up)
     finally:
         if path and os.path.exists(path):
             try:
@@ -486,7 +368,6 @@ async def main():
             marker, start, saved_failed = await load_marker()
             status = Status(marker, start, initial_failed=saved_failed)
 
-            # Sirf Message IDs collect karein taaki memory low rahe aur references expire na hon
             msg_ids_to_process = list(status.failed)
 
             async for m in app.get_chat_history(SOURCE):
@@ -494,13 +375,12 @@ async def main():
                     if m.id not in msg_ids_to_process:
                         msg_ids_to_process.append(m.id)
 
-            msg_ids_to_process.sort()  # Ascending order
+            msg_ids_to_process.sort()
             status.total = len(msg_ids_to_process)
             status.line = f"{src.title} ➜ {dst.title}"
             await status.push(force=True)
 
             for mid in msg_ids_to_process:
-                # Fresh message runtime par load karein
                 try:
                     m = await app.get_messages(SOURCE, mid)
                 except Exception as e:
@@ -512,7 +392,7 @@ async def main():
 
                 status.file = file_name_of(m)
                 
-                # Image check
+                # Image skip logic
                 if is_image(m):
                     status.done += 1
                     if m.id in status.failed:
@@ -524,7 +404,7 @@ async def main():
                     log.info(f"skipped image {m.id} ({status.done}/{status.total})")
                     continue
 
-                # HTML check
+                # HTML skip logic
                 if is_html(m):
                     status.done += 1
                     if m.id in status.failed:
@@ -550,7 +430,7 @@ async def main():
                         status.line = f"⚠️ Error (try {attempt}/3): {e!r}"[:300]
                         await status.push(force=True)
                         log.warning(f"Error on message {m.id} attempt {attempt}: {e}")
-                        await asyncio.sleep(8)
+                        await asyncio.sleep(6)
 
                 status.done += 1
                 
