@@ -13,7 +13,7 @@ from hashlib import md5
 from pathlib import PurePath
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Logging setup (Render logs ke liye)
+# Logging setup (Render logs me clean visibility ke liye)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 log = logging.getLogger(__name__)
 
@@ -42,7 +42,12 @@ threading.Thread(target=keep_port_open, daemon=True).start()
 # --- PYROGRAM & FAST UPLOADER LOGIC ---
 from pyrogram import Client, raw
 from pyrogram.enums import ParseMode
-from pyrogram.errors import FloodWait, MessageNotModified, ChatForwardsRestricted
+from pyrogram.errors import (
+    FloodWait,
+    MessageNotModified,
+    ChatForwardsRestricted,
+    FileReferenceExpired
+)
 
 async def fast_save_file(
     client: Client,
@@ -112,7 +117,7 @@ async def fast_save_file(
                             bytes=chunk_bytes
                         )
                     
-                    # Persistent client connection reuse (bar-baar handshake nahi hoga)
+                    # Persistent client connection reuse
                     await client.invoke(rpc)
 
                     async with progress_lock:
@@ -126,7 +131,7 @@ async def fast_save_file(
                         else:
                             await client.loop.run_in_executor(client.executor, func)
                     
-                    await asyncio.sleep(0.04)  # Flood throttle prevention
+                    await asyncio.sleep(0.04)
                     break
 
                 except FloodWait as e:
@@ -347,6 +352,14 @@ def is_html(m):
 
 
 async def send(m, chat_protected):
+    # Fresh message ensure karna taaki FILE_REFERENCE_EXPIRED na ho
+    try:
+        fresh_m = await app.get_messages(SOURCE, m.id)
+        if fresh_m and not fresh_m.empty:
+            m = fresh_m
+    except Exception as e:
+        log.warning(f"Failed to refresh message {m.id}: {e}")
+
     if m.text:
         cleaned_text = clean_caption(m.text.html)
         if cleaned_text:
@@ -362,15 +375,31 @@ async def send(m, chat_protected):
 
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     status.start_transfer()
-    path = await app.download_media(
-        m, 
-        file_name=DOWNLOAD_DIR,
-        progress=progress, 
-        progress_args=("📥 Download",)
-    )
+    
+    # Download with FileReferenceExpired retry handling
+    path = None
+    try:
+        path = await app.download_media(
+            m, 
+            file_name=DOWNLOAD_DIR,
+            progress=progress, 
+            progress_args=("📥 Download",)
+        )
+    except FileReferenceExpired:
+        log.warning(f"FileReferenceExpired on {m.id}, refreshing message context and retrying...")
+        m = await app.get_messages(SOURCE, m.id)
+        path = await app.download_media(
+            m, 
+            file_name=DOWNLOAD_DIR,
+            progress=progress, 
+            progress_args=("📥 Download (Retry)",)
+        )
 
-    if not path or not os.path.exists(path):
-        raise FileNotFoundError(f"Media download failed for message {m.id}")
+    # 0-byte check taaki fast_save_file crash na ho
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        if path and os.path.exists(path):
+            os.remove(path)
+        raise FileNotFoundError(f"Media download failed or is 0 bytes for message {m.id}")
 
     thumb_path = None
     if m.video and getattr(m.video, "thumbs", None):
@@ -460,32 +489,30 @@ async def main():
             marker, start, saved_failed = await load_marker()
             status = Status(marker, start, initial_failed=saved_failed)
 
-            # 1. PENDING FAILED MESSAGES FETCH (Priority execution on restart)
-            failed_msgs = []
-            if status.failed:
-                log.info(f"Retrying previously failed messages: {status.failed}")
-                status.line = f"🔄 Retrying {len(status.failed)} failed messages..."
-                await status.push(force=True)
-                for fid in list(status.failed):
-                    try:
-                        m_obj = await app.get_messages(SOURCE, fid)
-                        if m_obj and not m_obj.empty:
-                            failed_msgs.append(m_obj)
-                    except Exception as err:
-                        log.warning(f"Could not fetch failed msg {fid}: {err}")
+            # Sirf Message IDs collect karein taaki memory safe rahe aur file_reference expire na ho
+            msg_ids_to_process = list(status.failed)
 
-            # 2. NEW MESSAGES FETCH (start se aage waale)
-            new_msgs = [m async for m in app.get_chat_history(SOURCE)
-                        if m.id > start and not m.service and not m.empty]
-            new_msgs.reverse()
+            async for m in app.get_chat_history(SOURCE):
+                if m.id > start and not m.service and not m.empty:
+                    if m.id not in msg_ids_to_process:
+                        msg_ids_to_process.append(m.id)
 
-            # Sabse pehle pending failed process honge, uske baad new messages
-            msgs = failed_msgs + [m for m in new_msgs if m.id not in status.failed]
-            status.total = len(msgs)
+            msg_ids_to_process.sort()  # Ascending order
+            status.total = len(msg_ids_to_process)
             status.line = f"{src.title} ➜ {dst.title}"
             await status.push(force=True)
 
-            for m in msgs:
+            for mid in msg_ids_to_process:
+                # Runtime par fresh message fetch karein
+                try:
+                    m = await app.get_messages(SOURCE, mid)
+                except Exception as e:
+                    log.warning(f"Could not fetch msg {mid}: {e}")
+                    continue
+
+                if not m or m.empty:
+                    continue
+
                 status.file = file_name_of(m)
                 
                 # Image check
@@ -526,19 +553,17 @@ async def main():
                         status.line = f"⚠️ Error (try {attempt}/3): {e!r}"[:300]
                         await status.push(force=True)
                         log.warning(f"Error on message {m.id} attempt {attempt}: {e}")
-                        await asyncio.sleep(10)
+                        await asyncio.sleep(8)
 
                 status.done += 1
                 
                 if ok:
-                    # Agar success hua toh failed list se hatayenge
                     if m.id in status.failed:
                         status.failed.remove(m.id)
                     if m.id > status.last_id:
                         status.last_id = m.id
                     status.line = "✅ Ho gaya"
                 else:
-                    # Agar fail hua toh failed list me add karenge aur last_id ko aage nahi badhayenge
                     if m.id not in status.failed:
                         status.failed.append(m.id)
                     status.line = f"❌ {m.id} failed (added to retry list)"
