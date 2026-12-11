@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 # --- PYTHON 3.10+ SAFE EVENT LOOP SETUP ---
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
+# session string BQHKNSIAxIlplODYSq0_GyciI49jvQfsvFnzjQWwk42VkURKhrAo5ANlTkFu2aA9n8W54vnM6boGtRx7BkuAe3XJQKv2Nqv2-Ukz-jZY477NkW5T3-RN2W9v-cgMlD9LMDC90F8iJD8XJH7Llzhu1sjYB-XoocLYKz89vNVYjTQg_JxBNwqqtiJ3XQg42E35y2q_uCF9fNPe6aw7GOzCi2QJ4omKs9Be4XrSyn_e0rsOOIkckme_DRcKBBxQMk6HNmhw7Qwfq7bRAft0h6tz0sU7QXeHGkH1JUMunn_dvN8p26MxG-mYrO6QFghyv7iUxST35Wj4atAb5CR2G8KRnxlxFJObpAAAAAAvb80bAA
 
 # --- RENDER PORT BINDING (HEALTH CHECK SERVER) ---
 class Ping(BaseHTTPRequestHandler):
@@ -59,8 +60,8 @@ if not SESSION_STRING:
     time.sleep(3600)
     sys.exit(1)
 
-SOURCE = -1005768125020   # yahan se download
-TARGET = -1006073707457   # yahan upload
+SOURCE = -1003885691143   # yahan se download
+TARGET = -1005906618695   # yahan upload
 DOWNLOAD_DIR = "downloads/"
 EDIT_EVERY = 5
 PHOTO_UPLOAD_TIMEOUT = 60
